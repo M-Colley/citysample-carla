@@ -43,10 +43,7 @@ standard UE `AActor`s:
     and walkers are published into Mass as `FMassTrafficObstacleTag` entities so
     ambient MassTraffic vehicles brake to `0 km/h` behind CARLA actors, while
     CARLA's Traffic Manager yields to nearby `.mass.` proxies ([carla#10366](https://github.com/carla-simulator/carla/issues/10366) / [PR #10369](https://github.com/carla-simulator/carla/pull/10369)).
-  - To run purely CARLA-controlled traffic or walkers without Epic's ambient
-    populations, pass `-ExecCmds "carla.MassBridge.DisableMassTraffic 1"` (and/or
-    `"carla.MassBridge.DisableMassCrowd 1"`), which despawns Mass vehicle/crowd
-    spawners while keeping intersection traffic-light visuals intact.
+  - Use `MassTraffic.NumTrafficVehiclesScale` (e.g. `0.2`) and `carla.MassBridge.CrowdDensityScale` (e.g. `0.05`) in `-ExecCmds` to scale Epic's ambient vehicles and pedestrians independently from the command line, or pass `-StartupCVars "ai.mass.scalability.SpawnDensityMultiplier=0.05"` to `Run-CarlaCity.ps1` (`AMassSpawner::BeginPlay` reads `ai.mass.scalability.SpawnDensityMultiplier` once before `-ExecCmds` runs on Frame 1, so `Run-CarlaCity.ps1` injects it during `PreInit` via `-ini:Engine:[ConsoleVariables]`). Pass `-ExecCmds "carla.MassBridge.DisableMassTraffic 1"` and/or `"carla.MassBridge.DisableMassCrowd 1"` to despawn Epic's ambient populations completely while keeping intersection traffic-light visuals active.
 
 ### 1.3 Speed-limit and yield signs vs. City Sample visual street props
 Epic's City Sample drives traffic off ZoneGraph lane tags and authors traffic

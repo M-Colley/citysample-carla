@@ -122,6 +122,7 @@ private:
 
     bool bMassTrafficDisabledApplied = false;
     bool bMassCrowdDisabledApplied = false;
+    float AppliedCrowdDensityScale = -1.0f;
 
     /// Last known pose, used to differentiate a velocity. MassTraffic vehicles
     /// have no FMassVelocityFragment, so there is nothing to read directly.

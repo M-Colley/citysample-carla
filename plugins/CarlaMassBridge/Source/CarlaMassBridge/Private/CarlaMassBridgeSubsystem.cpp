@@ -75,6 +75,17 @@ namespace
            "  1: despawn MassCrowd spawners"),
       ECVF_Default);
 
+  static TAutoConsoleVariable<float> CVarCarlaMassCrowdDensityScale(
+      TEXT("carla.MassBridge.CrowdDensityScale"),
+      -1.0f,
+      TEXT("Scale City Sample's ambient MassCrowd pedestrian spawners from -ExecCmds "
+           "or at runtime (unlike ai.mass.scalability.SpawnDensityMultiplier, which "
+           "must be set in PreInit before AMassSpawner::BeginPlay).\n"
+           "  < 0 : leave MassCrowd density untouched (default -1.0)\n"
+           "  0.0 : despawn all MassCrowd pedestrians\n"
+           "  > 0 : despawn and respawn MassCrowd spawners at this scale (e.g. 0.05)"),
+      ECVF_Default);
+
   bool IsHeroActor(const FCarlaActor *CarlaActor)
   {
     if (CarlaActor == nullptr || CarlaActor->IsDormant() ||
@@ -450,11 +461,13 @@ void UCarlaMassBridgeSubsystem::ApplyMassPopulationToggles()
     }
 
     const bool bWantNoCrowd = (CVarCarlaDisableMassCrowd.GetValueOnGameThread() != 0);
-    if (bWantNoCrowd)
+    const float ExplicitCrowdScale = CVarCarlaMassCrowdDensityScale.GetValueOnGameThread();
+    const float DesiredCrowdScale = bWantNoCrowd ? 0.0f : ExplicitCrowdScale;
+    if (DesiredCrowdScale >= 0.0f)
     {
-        if (!bMassCrowdDisabledApplied)
+        if (!FMath::IsNearlyEqual(AppliedCrowdDensityScale, DesiredCrowdScale, 1e-4f))
         {
-            int32 DespawnedCrowd = 0;
+            int32 UpdatedCrowd = 0;
             for (TActorIterator<AMassSpawner> It(World); It; ++It)
             {
                 AMassSpawner *Spawner = *It;
@@ -462,21 +475,49 @@ void UCarlaMassBridgeSubsystem::ApplyMassPopulationToggles()
                 {
                     continue;
                 }
-                Spawner->ScaleSpawningCount(0.0f);
                 Spawner->DoDespawning();
-                ++DespawnedCrowd;
+                Spawner->ScaleSpawningCount(DesiredCrowdScale);
+                // Always call DoSpawning(), even for 0.0f: AMassSpawner::DoDespawning()
+                // does not cancel an in-flight BeginPlay StreamingHandle, whereas
+                // DoSpawning() cancels it and short-circuits on Count <= 0.
+                Spawner->DoSpawning();
+                ++UpdatedCrowd;
             }
-            if (DespawnedCrowd > 0)
+            if (UpdatedCrowd > 0)
             {
                 UE_LOG(LogCarlaCitySample, Log,
-                       TEXT("CarlaMassBridge: disabled %d MassCrowd spawner(s)"),
-                       DespawnedCrowd);
-                bMassCrowdDisabledApplied = true;
+                       TEXT("CarlaMassBridge: applied CrowdDensityScale=%.3f across %d MassCrowd spawner(s)"),
+                       DesiredCrowdScale, UpdatedCrowd);
+                AppliedCrowdDensityScale = DesiredCrowdScale;
+                bMassCrowdDisabledApplied = (DesiredCrowdScale == 0.0f);
             }
         }
     }
     else
     {
+        if (AppliedCrowdDensityScale >= 0.0f)
+        {
+            int32 RestoredCrowd = 0;
+            for (TActorIterator<AMassSpawner> It(World); It; ++It)
+            {
+                AMassSpawner *Spawner = *It;
+                if (!IsValid(Spawner) || !Spawner->GetName().Contains(TEXT("Crowd")))
+                {
+                    continue;
+                }
+                Spawner->DoDespawning();
+                Spawner->ScaleSpawningCount(1.0f);
+                Spawner->DoSpawning();
+                ++RestoredCrowd;
+            }
+            if (RestoredCrowd > 0)
+            {
+                UE_LOG(LogCarlaCitySample, Log,
+                       TEXT("CarlaMassBridge: restored MassCrowd density (1.0) across %d spawner(s)"),
+                       RestoredCrowd);
+            }
+            AppliedCrowdDensityScale = -1.0f;
+        }
         bMassCrowdDisabledApplied = false;
     }
 }
@@ -631,6 +672,9 @@ void UCarlaMassBridgeSubsystem::RemoveAllObstacleEntities()
 
 void UCarlaMassBridgeSubsystem::Deinitialize()
 {
+    bMassTrafficDisabledApplied = false;
+    bMassCrowdDisabledApplied = false;
+    AppliedCrowdDensityScale = -1.0f;
     TaggedMassVisualizers.Reset();
     RemoveAllObstacleEntities();
     ObstacleArchetype.Reset();

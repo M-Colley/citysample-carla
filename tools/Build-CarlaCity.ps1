@@ -28,9 +28,7 @@
 param(
     [string] $CitySample = $(if ($env:CITYSAMPLE_DIR) { $env:CITYSAMPLE_DIR }
                        else { Join-Path $env:USERPROFILE "Documents\Unreal Projects\CitySample" }),
-    [string] $EnginePath = $(if ($env:CARLA_UE_DIR) { $env:CARLA_UE_DIR }
-                       elseif ($env:CARLA_UNREAL_ENGINE_PATH) { $env:CARLA_UNREAL_ENGINE_PATH }
-                       else { "C:\carla-ue58\UnrealEngine5_carla" }),
+    [string] $EnginePath = "",
     [ValidateSet("Development", "DebugGame", "")]
     [string] $Configuration = "",
     [string] $LogDir = "",
@@ -38,6 +36,29 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $EnginePath) {
+    if ($env:CARLA_UE_DIR) { $EnginePath = $env:CARLA_UE_DIR }
+    else {
+        # Prefer the engine fork Integrate-CarlaIntoCitySample.ps1 wrote into
+        # CitySample.uproject BEFORE $env:CARLA_UNREAL_ENGINE_PATH, which CARLA 0.10
+        # persists globally in HKCU\Environment and leaves pointing at an older engine.
+        $uprojProbe = Join-Path $CitySample "CitySample.uproject"
+        if (Test-Path -LiteralPath $uprojProbe) {
+            try {
+                $assoc = (Get-Content -LiteralPath $uprojProbe -Raw | ConvertFrom-Json).EngineAssociation
+                if ($assoc) {
+                    $buildsKey = Get-Item -LiteralPath "HKCU:\Software\Epic Games\Unreal Engine\Builds" -ErrorAction SilentlyContinue
+                    $regVal = if ($buildsKey) { $buildsKey.GetValue($assoc) } else { $null }
+                    if ($regVal -and (Test-Path -LiteralPath $regVal)) {
+                        $EnginePath = $regVal
+                    }
+                }
+            } catch { }
+        }
+        if (-not $EnginePath -and $env:CARLA_UNREAL_ENGINE_PATH) { $EnginePath = $env:CARLA_UNREAL_ENGINE_PATH }
+        if (-not $EnginePath) { $EnginePath = "C:\carla-ue58\UnrealEngine5_carla" }
+    }
+}
 if (-not $LogDir) { $LogDir = Join-Path $PSScriptRoot "..\logs" }
 
 $uproject = Join-Path $CitySample "CitySample.uproject"
@@ -67,6 +88,30 @@ if ($Clean) {
 
 $configs = if ($Configuration) { @($Configuration) } else { @("Development", "DebugGame") }
 
+# UE 5.8's UnrealBuildAccelerator defaults its 40 GB session/linker scratch area to
+# %ProgramData%\Epic\UnrealBuildAccelerator on the system drive. When C: is critically
+# low (< 25 GB free) and another local volume has ample room, spill UBA and TEMP/TMP
+# there so link.exe does not fail mid-build with LNK1108 / LNK1201 out-of-disk-space.
+$extraUbtArgs = @()
+$overrideTemp = $null
+$sysRoot = if ($env:SystemDrive) { $env:SystemDrive.TrimEnd('\', ':') } else { "C" }
+$sysDrive = Get-PSDrive -Name $sysRoot -PSProvider FileSystem -ErrorAction SilentlyContinue
+if ($sysDrive -and ($sysDrive.Free -lt 25GB)) {
+    $bestDrive = Get-PSDrive -PSProvider FileSystem |
+        Where-Object { $_.Free -gt ($sysDrive.Free + 20GB) -and $_.Root -match '^[A-Z]:\\$' } |
+        Sort-Object Free -Descending |
+        Select-Object -First 1
+    if ($bestDrive) {
+        $ubaDir = Join-Path $bestDrive.Root "UnrealBuildAcceleratorTemp"
+        $overrideTemp = Join-Path $ubaDir "tmp"
+        New-Item -ItemType Directory -Path $ubaDir -Force | Out-Null
+        New-Item -ItemType Directory -Path $overrideTemp -Force | Out-Null
+        $extraUbtArgs += "-UBARootDir=$ubaDir"
+        Write-Host ("    uba    : {0} ({1:N0} GB free; {2}: has {3:N1} GB free)" -f `
+            $ubaDir, ($bestDrive.Free / 1GB), $sysRoot, ($sysDrive.Free / 1GB)) -ForegroundColor DarkGray
+    }
+}
+
 foreach ($cfg in $configs) {
     $log = Join-Path $LogDir "build-carlacity-$($cfg.ToLower()).log"
     Write-Host "`n=== building CitySampleEditor | Win64 | $cfg ===" -ForegroundColor Cyan
@@ -78,14 +123,22 @@ foreach ($cfg in $configs) {
     # lingers ~10 min after compilation succeeds, stalling Start-Process -Wait.
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $prevEap = $ErrorActionPreference
+    $prevTemp = $env:TEMP
+    $prevTmp  = $env:TMP
     $ErrorActionPreference = "Continue"
     $exitCode = 1
     Push-Location $EnginePath
     try {
-        & $buildBat "CitySampleEditor" "Win64" $cfg "-Project=$uproject" "-WaitMutex" "-FromMsBuild" 2>&1 |
+        if ($overrideTemp) {
+            $env:TEMP = $overrideTemp
+            $env:TMP  = $overrideTemp
+        }
+        & $buildBat "CitySampleEditor" "Win64" $cfg "-Project=$uproject" "-WaitMutex" "-FromMsBuild" @extraUbtArgs 2>&1 |
             Tee-Object -FilePath $log
         $exitCode = $LASTEXITCODE
     } finally {
+        $env:TEMP = $prevTemp
+        $env:TMP  = $prevTmp
         Pop-Location
         $ErrorActionPreference = $prevEap
     }

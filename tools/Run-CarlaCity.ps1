@@ -18,20 +18,24 @@
 .PARAMETER RenderOffScreen
     No window. Useful over RDP or for headless validation runs.
 
+.PARAMETER StartupCVars
+    Console variables applied during engine PreInit via -ini:Engine:[ConsoleVariables]:Key=Value
+    (accepts either "Key=Value" or "Key Value"). Required for CVars that Unreal reads once
+    during BeginPlay before -ExecCmds runs on Frame 1, such as
+    ai.mass.scalability.SpawnDensityMultiplier=0.05.
+
 .EXAMPLE
     powershell -File tools\Run-CarlaCity.ps1
     powershell -File tools\Run-CarlaCity.ps1 -Map Big_City_LVL -Quality Epic
+    powershell -File tools\Run-CarlaCity.ps1 -StartupCVars "ai.mass.scalability.SpawnDensityMultiplier=0.05"
 #>
 [CmdletBinding()]
 param(
     [string] $CitySample = $(if ($env:CITYSAMPLE_DIR) { $env:CITYSAMPLE_DIR }
                        else { Join-Path $env:USERPROFILE "Documents\Unreal Projects\CitySample" }),
-    [string] $EnginePath = $(if ($env:CARLA_UE_DIR) { $env:CARLA_UE_DIR }
-                       elseif ($env:CARLA_UNREAL_ENGINE_PATH) { $env:CARLA_UNREAL_ENGINE_PATH }
-                       else { "C:\carla-ue58\UnrealEngine5_carla" }),
+    [string] $EnginePath = "",
     # Only used to warn when the project's copy of the CARLA plugin is stale.
-    [string] $CarlaRepo  = $(if ($env:CARLA_DIR) { $env:CARLA_DIR }
-                      else { "C:\carla-ue58\carla" }),
+    [string] $CarlaRepo  = "",
     [ValidateSet("Small_City_LVL", "Big_City_LVL", "City_Open_World_Template")]
     [string] $Map = "Small_City_LVL",
     [ValidateSet("Development", "DebugGame")]
@@ -46,16 +50,52 @@ param(
     # 15-minute default made that look like a failure, threw, and left the
     # editor running - so the next run then hit 'port already in use'.
     [int]    $TimeoutSeconds = 9000,
-    # Console commands to run at startup. This server has no interactive
-    # console - it launches -game with stdout redirected to a file - so this is
-    # the only way to set a CVar without editing DefaultEngine.ini.
+    # Console commands to run after map load (Frame 1). Note that CVars latched
+    # during BeginPlay (e.g. ai.mass.scalability.SpawnDensityMultiplier) are too
+    # late for -ExecCmds alone; pass those via -StartupCVars (this script also
+    # auto-promotes ai.mass.scalability.* if passed in -ExecCmds).
     #   -ExecCmds "carla.MassBridge.Enable 1"
     [string[]] $ExecCmds = @(),
+    # Console variables injected in PreInit via -ini:Engine:[ConsoleVariables]:Key=Value
+    # before AMassSpawner::BeginPlay and renderer initialization run.
+    [Alias("CVars")]
+    [string[]] $StartupCVars = @(),
     [switch] $RenderOffScreen,
     [string] $LogDir = ""
 )
 
 $ErrorActionPreference = "Stop"
+if (-not $EnginePath) {
+    if ($env:CARLA_UE_DIR) { $EnginePath = $env:CARLA_UE_DIR }
+    else {
+        $uprojProbe = Join-Path $CitySample "CitySample.uproject"
+        if (Test-Path -LiteralPath $uprojProbe) {
+            try {
+                $assoc = (Get-Content -LiteralPath $uprojProbe -Raw | ConvertFrom-Json).EngineAssociation
+                if ($assoc) {
+                    $buildsKey = Get-Item -LiteralPath "HKCU:\Software\Epic Games\Unreal Engine\Builds" -ErrorAction SilentlyContinue
+                    $regVal = if ($buildsKey) { $buildsKey.GetValue($assoc) } else { $null }
+                    if ($regVal -and (Test-Path -LiteralPath $regVal)) {
+                        $EnginePath = $regVal
+                    }
+                }
+            } catch { }
+        }
+        if (-not $EnginePath -and $env:CARLA_UNREAL_ENGINE_PATH) { $EnginePath = $env:CARLA_UNREAL_ENGINE_PATH }
+        if (-not $EnginePath) { $EnginePath = "C:\carla-ue58\UnrealEngine5_carla" }
+    }
+}
+if (-not $CarlaRepo) {
+    if ($env:CARLA_DIR) { $CarlaRepo = $env:CARLA_DIR }
+    else {
+        $siblingCarla = Join-Path (Split-Path $EnginePath -Parent) "Carla"
+        if (Test-Path -LiteralPath (Join-Path $siblingCarla "Unreal\CarlaUnreal\Plugins\Carla")) {
+            $CarlaRepo = $siblingCarla
+        } else {
+            $CarlaRepo = "C:\carla-ue58\carla"
+        }
+    }
+}
 if (-not $LogDir) { $LogDir = Join-Path $PSScriptRoot "..\logs" }
 
 $uproject = Join-Path $CitySample "CitySample.uproject"
@@ -135,6 +175,32 @@ $args = @(
     "-unattended",
     "-stdout", "-FullStdOutLogOutput"
 )
+$preInitPairs = [System.Collections.Generic.List[string]]::new()
+# Split on commas too: `powershell -File script.ps1 -StartupCVars "a=1","b=2"`
+# passes a single comma-joined string rather than a two-element PowerShell array.
+foreach ($raw in ($StartupCVars | ForEach-Object { $_ -split ',' })) {
+    $trimmed = $raw.Trim()
+    if (-not $trimmed) { continue }
+    if ($trimmed -match '^([^\s=]+)\s*(?:=|\s+)\s*(.+)$') {
+        $preInitPairs.Add("$($Matches[1])=$($Matches[2].Trim())")
+    } else {
+        throw "Invalid -StartupCVars entry '$raw'. Expected 'Name=Value' or 'Name Value'."
+    }
+}
+foreach ($cmd in ($ExecCmds | ForEach-Object { $_ -split ',' })) {
+    # Auto-promote PreInit-only CVars if passed in -ExecCmds, where Frame 1 is
+    # otherwise too late for AMassSpawner::BeginPlay / renderer init.
+    if ($cmd.Trim() -match '^(ai\.mass\.scalability\.[^\s=]+|r\.CARLA\.[^\s=]+)\s*(?:=|\s+)\s*(.+)$') {
+        $pair = "$($Matches[1])=$($Matches[2].Trim())"
+        if (-not $preInitPairs.Contains($pair)) {
+            $preInitPairs.Add($pair)
+        }
+    }
+}
+foreach ($pair in $preInitPairs) {
+    $args += "-ini:Engine:[ConsoleVariables]:$pair"
+}
+
 if ($ExecCmds.Count -gt 0) {
     # UE splits -ExecCmds on COMMAS (ExecCmds.ParseIntoArray(..., TEXT(","))).
     #
@@ -157,6 +223,7 @@ Write-Host "    map     : /Game/Map/$Map"
 Write-Host "    gamemode: $gameMode"
 Write-Host "    binary  : $(Split-Path $exe -Leaf)"
 Write-Host "    port    : $Port"
+if ($preInitPairs.Count -gt 0) { Write-Host "    preinit : $($preInitPairs -join '  ,  ')" }
 if ($ExecCmds.Count -gt 0) { Write-Host "    execcmds: $($ExecCmds -join '  ,  ')" }
 Write-Host "    log     : $log"
 

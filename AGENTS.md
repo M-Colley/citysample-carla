@@ -100,10 +100,7 @@ Every Python converter has `--selftest` and needs no server.
 Each of these produced a wrong diagnosis before the real cause was found. They
 are in the code comments too; this is the index.
 
-- **`-ExecCmds` splits on commas, not `|`.** Joining with `|` does not error: UE
-  runs the whole string as one command, sets the first CVar from a garbage
-  argument that `atoi`s to 1, and silently drops the rest. Symptom: one feature
-  works, the other is absent, nothing logged.
+- **`-ExecCmds` splits on commas and runs AFTER `BeginPlay`.** Joining commands with `|` passes the entire string as one command, sets the first CVar from a trailing argument whose `atoi` is `1`, and drops the remaining commands silently. In addition, CVars read once inside `AMassSpawner::BeginPlay` (such as `ai.mass.scalability.SpawnDensityMultiplier`) latch before `-ExecCmds` executes on Frame 1; pass those via `Run-CarlaCity.ps1 -StartupCVars` (`-ini:Engine:[ConsoleVariables]:...`) or use `carla.MassBridge.CrowdDensityScale` to despawn and respawn `MassCrowd` spawners at runtime.
 - **Never cache "already done" against a raw pointer.** World Partition unloads
   and reloads containers, and the allocator reuses addresses. A `TSet` of raw
   component or container pointers reports new, untagged geometry as finished.
