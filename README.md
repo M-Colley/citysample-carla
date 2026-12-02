@@ -21,7 +21,7 @@ You can stop after Part A if you only need the road network, or continue through
 | **[Part A — Road network](#2-part-a--extract-the-road-network)** | `Small_City_LVL` and `Big_City_LVL` exported as ASAM **OpenDRIVE** (`.xodr`) with signals, signs, speed limits, and crosswalks. Runs in any CARLA (`generate_opendrive_world`). | Stock UE 5.8 + City Sample + Python 3.10+ |
 | **[Part B — Full city server](#3-part-b--run-city-sample-as-a-carla-10-server)** | CARLA 1.0 serving the City Sample levels directly — Nanite/Lumen buildings, props, Mass traffic & crowd, pedestrian navmeshes, and full sensor suite. | Also needs CARLA 1.0 + CARLA's UE 5.8 fork built from source (~385 GB disk, 64 GB RAM) |
 
-### Supported Maps (CARLA 1.0, `v1.2.3`)
+### Supported Maps (CARLA 1.0, `v1.2.4`)
 
 | Map | Footprint | Roads & Junctions | Signals & Curbside Signs | Pedestrian NavMesh |
 |---|---|---|---|---|
@@ -30,7 +30,7 @@ You can stop after Part A if you only need the road network, or continue through
 
 > ### Quick Notes Before Collecting Data
 >
-> - **Works out of the box**: Properly exposed RGB cameras (CARLA's competing fallback sky is suppressed automatically on pre-lit levels), depth, GNSS, IMU, collision sensors, vehicle control, mid-block lane changes across multi-lane carriageways, **synchronised MassTraffic and CARLA traffic lights** (`355/355` on `Small_City_LVL` and `2,175/2,176` across all `619` groups on `Big_City_LVL`, `0` red-light violations in light or heavy traffic), **camera semantic segmentation** (`0.0 %` settled unlabeled on `Small_City_LVL`, `0.4 %` on `Big_City_LVL`, `0.00 %` out-of-range labels from Run 1, including Mass vehicles and pedestrians), **semantic & plain LiDAR** (`1.26 %-1.96 %` unlabeled, `0` ego self-hits), **radar**, `ground_projection`, `cast_ray`, stop/yield/speed-limit signs (`0` poles in driving lanes), and exact crosswalks (`0.00 m` offset). (`carla.MassBridge.SyncTrafficLights`, `carla.MassBridge.ActuateSignalisedIntersections`, `carla.FastGeoTagger.Enable`, and `carla.MassBridge.ExportCarlaObstacles` all default to `1`.)
+> - **Works out of the box**: Properly exposed RGB cameras (CARLA's competing fallback sky is suppressed automatically on pre-lit levels), **real-time HDR rear-view and wing mirrors** across CARLA vehicles, depth, GNSS, IMU, collision sensors, vehicle control, mid-block lane changes across multi-lane carriageways, **synchronised MassTraffic and CARLA traffic lights** (`355/355` on `Small_City_LVL` and `2,175/2,176` across all `619` groups on `Big_City_LVL`, `0` red-light violations in light or heavy traffic), **camera semantic segmentation** (`0.0 %` settled unlabeled on `Small_City_LVL`, `0.4 %` on `Big_City_LVL`, `0.00 %` out-of-range labels from Run 1, including Mass vehicles and pedestrians), **semantic & plain LiDAR** (`1.26 %-1.96 %` unlabeled, `0` ego self-hits), **radar**, `ground_projection`, `cast_ray`, stop/yield/speed-limit signs (`0` poles in driving lanes), and exact crosswalks (`0.00 m` offset). (`carla.MassBridge.SyncTrafficLights`, `carla.MassBridge.ActuateSignalisedIntersections`, `carla.FastGeoTagger.Enable`, `carla.Mirrors.Enable`, and `carla.MassBridge.ExportCarlaObstacles` all default to `1`.)
 > - **Two opt-in additions**:
 >   - Pass `-ExecCmds "carla.MassBridge.Enable 1"` to mirror Epic's ambient **Mass traffic and crowd** (`150` vehicles + `100` walkers nearest `role_name="hero"` or the spectator) into `world.get_actors()` with **two-way yielding** alongside CARLA's Traffic Manager, or pass `"carla.MassBridge.DisableMassTraffic 1"` for pure CARLA traffic (overhead signals automatically switch to `CARLA -> Mass` sync; §3 Step 6).
 >   - Build & install the **Recast navmesh** (`Content\Map\Nav\<Map>.bin` or `Saved\Nav\<Map>.bin`) to enable CARLA walkers and `get_random_location_from_navigation()` (§3 Step 3).
@@ -200,6 +200,7 @@ Useful server flags (`Run-CarlaCity.ps1`):
 | `MassTraffic.NumTrafficVehiclesScale` | `1.0` | Scale ambient MassTraffic vehicle count from `-ExecCmds` (e.g. `0.2`) |
 | `-StartupCVars "Key=Value"` | off | Apply `PreInit` CVars via `-ini:Engine:[ConsoleVariables]` before `BeginPlay` spawners run (e.g. `ai.mass.scalability.SpawnDensityMultiplier=0.05`) |
 | `carla.FastGeoTagger.Enable` | `1` | Semantic segmentation & semantic LiDAR tagging for registered `FastGeoStreaming` geometry |
+| `carla.Mirrors.Enable` | `1` | Attach real-time HDR rear-view & wing-mirror render targets to active CARLA vehicles (`MaxVehicles`, `ResolutionScale`, `Brightness`) |
 | `carla.Weather.KeepFallbackSkyOnLitMaps` | `0` | Keep CARLA's `BP_Carla_Sky` even when the map already owns a directional sun light |
 | `carla.Streaming.HeroRadiusCm` | engine default | Override the hero vehicle's World Partition streaming radius (or set `world_settings.tile_stream_distance` live from Python) |
 
@@ -229,7 +230,7 @@ python %CARLA_DIR%/PythonAPI/examples/nvidia/nurec/nurec_runner.py --port 2000 -
 
 ---
 
-## 5. Measured Validation (`v1.2.3` on CARLA 1.0)
+## 5. Measured Validation (`v1.2.4` on CARLA 1.0)
 
 All figures below were measured on the live CARLA `1.0` server (`3ea166118d2c` / UE 5.8 `b76fce0e3bcb`) with default `SyncTrafficLights=1`, default `FastGeoTagger=1`, default native-sun lighting, and `MassBridge` enabled:
 

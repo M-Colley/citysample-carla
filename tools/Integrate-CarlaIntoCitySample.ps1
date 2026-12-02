@@ -53,13 +53,10 @@
 #>
 [CmdletBinding()]
 param(
-    [string] $CarlaRoot  = $(if ($env:CARLA_DIR) { $env:CARLA_DIR }
-                      else { "C:\carla-ue58\carla" }),
+    [string] $CarlaRoot  = "",
     [string] $CitySample = $(if ($env:CITYSAMPLE_DIR) { $env:CITYSAMPLE_DIR }
                        else { Join-Path $env:USERPROFILE "Documents\Unreal Projects\CitySample" }),
-    [string] $EnginePath = $(if ($env:CARLA_UE_DIR) { $env:CARLA_UE_DIR }
-                       elseif ($env:CARLA_UNREAL_ENGINE_PATH) { $env:CARLA_UNREAL_ENGINE_PATH }
-                       else { "C:\carla-ue58\UnrealEngine5_carla" }),
+    [string] $EnginePath = "",
     [string] $OpenDrive,
     [string] $NavMesh,
     [string] $BigCityOpenDrive,
@@ -72,6 +69,37 @@ param(
 
 $ErrorActionPreference = "Stop"
 $CitySample = (Get-Item -LiteralPath $CitySample -Force).FullName
+if (-not $EnginePath) {
+    if ($env:CARLA_UE_DIR) { $EnginePath = $env:CARLA_UE_DIR }
+    else {
+        $uprojProbe = Join-Path $CitySample "CitySample.uproject"
+        if (Test-Path -LiteralPath $uprojProbe) {
+            try {
+                $assoc = (Get-Content -LiteralPath $uprojProbe -Raw | ConvertFrom-Json).EngineAssociation
+                if ($assoc) {
+                    $buildsKeyProbe = Get-Item -LiteralPath "HKCU:\Software\Epic Games\Unreal Engine\Builds" -ErrorAction SilentlyContinue
+                    $regVal = if ($buildsKeyProbe) { $buildsKeyProbe.GetValue($assoc) } else { $null }
+                    if ($regVal -and (Test-Path -LiteralPath $regVal)) {
+                        $EnginePath = $regVal
+                    }
+                }
+            } catch { }
+        }
+        if (-not $EnginePath -and $env:CARLA_UNREAL_ENGINE_PATH) { $EnginePath = $env:CARLA_UNREAL_ENGINE_PATH }
+        if (-not $EnginePath) { $EnginePath = "C:\carla-ue58\UnrealEngine5_carla" }
+    }
+}
+if (-not $CarlaRoot) {
+    if ($env:CARLA_DIR) { $CarlaRoot = $env:CARLA_DIR }
+    else {
+        $siblingCarla = Join-Path (Split-Path $EnginePath -Parent) "Carla"
+        if (Test-Path -LiteralPath (Join-Path $siblingCarla "Unreal\CarlaUnreal\Plugins\Carla")) {
+            $CarlaRoot = $siblingCarla
+        } else {
+            $CarlaRoot = "C:\carla-ue58\carla"
+        }
+    }
+}
 
 $PLUGINS = @("Carla", "CarlaTools", "CarlaExporter", "StreetMap")
 $MODULE  = "CarlaDeviceProfileSelector"
@@ -704,6 +732,53 @@ if (($lines -join "`n") -notmatch 'r\.CARLA\.EnableSegmentationRendering') {
     }
     Ok "r.CARLA.EnableSegmentationRendering=1"
 } else { Note "segmentation CVar already present" }
+
+# --- off-screen reflections & behind-camera BVH retention ----------------
+# Stock City Sample sets r.RayTracing.Culling=3 (150 m OR 0.5 deg), excludes
+# InstancedStaticMeshes (FastGeo facades, MassTraffic, MassCrowd) from the BVH,
+# caps r.Lumen.HardwareRayTracing.MaxIterations at 128 (turning deeper reflection
+# rays black), disables SDF fallback, and leaves Hit Lighting off (so dynamic
+# vehicles/walkers lack Surface Cache cards in reflections). Update those keys
+# in place and ensure reflection Hit Lighting is present in [SystemSettings].
+$reflectionUpdates = [ordered]@{
+    "r.RayTracing.Culling"                                    = "1"
+    "r.RayTracing.Culling.Radius"                             = "30000"
+    "r.RayTracing.Geometry.InstancedStaticMeshes"             = "1"
+    "r.Lumen.HardwareRayTracing.MaxIterations"                = "8192"
+    "r.DistanceFields.SupportEvenIfHardwareRayTracingSupported" = "1"
+    "r.Lumen.HardwareRayTracing.LightingMode"                 = "2"
+    "r.Lumen.HardwareRayTracing.HitLighting.ReflectionCaptures" = "1"
+    "r.Lumen.HardwareRayTracing.HitLighting.Skylight"         = "1"
+    "r.Lumen.HardwareRayTracing.HitLighting.ShadowMode"       = "1"
+}
+$missingReflectionKeys = [System.Collections.Generic.List[string]]::new()
+foreach ($rk in $reflectionUpdates.Keys) {
+    $escaped = [regex]::Escape($rk)
+    $foundKey = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^\s*$escaped\s*=") {
+            $lines[$i] = "$rk=$($reflectionUpdates[$rk])"
+            $foundKey = $true
+        }
+    }
+    if (-not $foundKey) { $missingReflectionKeys.Add("$rk=$($reflectionUpdates[$rk])") }
+}
+if ($missingReflectionKeys.Count -gt 0) {
+    $sysIdx2 = ($lines | Select-String -Pattern '^\[SystemSettings\]' | Select-Object -First 1).LineNumber
+    if ($sysIdx2) {
+        $sysEnd = $sysIdx2
+        for ($i = $sysIdx2; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^\[' -and $i -gt $sysIdx2 - 1) { break }
+            $sysEnd = $i
+        }
+        $lines = Insert-After $lines $sysEnd @($missingReflectionKeys)
+    } else {
+        $lines += @('', '[SystemSettings]') + @($missingReflectionKeys)
+    }
+    Ok "off-screen reflection & BVH settings configured"
+} else {
+    Note "off-screen reflection & BVH settings updated"
+}
 
 Set-Content $engineIni -Value $lines -Encoding UTF8
 

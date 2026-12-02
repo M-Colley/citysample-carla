@@ -60,6 +60,19 @@ public class CarlaMassBridge : ModuleRules
             // Epic's pedestrians. FMassCrowdTag lives in MassCrowdFragments.h,
             // which is the MassCrowd plugin, not MassAI.
             "MassCrowd",
+            // Automotive rear-view and wing mirror procedural surfaces + HDR RTs.
+            "ProceduralMeshComponent",
+            "RenderCore",
+            "RHI",
         });
+
+        if (Target.bBuildEditor)
+        {
+            PrivateDependencyModuleNames.AddRange(new string[]
+            {
+                "MeshDescription",
+                "StaticMeshDescription",
+            });
+        }
     }
 }

@@ -36,6 +36,10 @@
         {
             "Name": "FastGeoStreaming",
             "Enabled": true
+        },
+        {
+            "Name": "ProceduralMeshComponent",
+            "Enabled": true
         }
     ]
 }
