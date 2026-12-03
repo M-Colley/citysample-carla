@@ -1,13 +1,13 @@
 {
     "FileVersion": 3,
-    "Version": 1,
-    "VersionName": "0.1",
+    "Version": 2,
+    "VersionName": "1.3.0",
     "FriendlyName": "CARLA Mass Bridge",
-    "Description": "Mirrors Epic's MassTraffic ECS entities into CARLA's actor registry as dormant proxies, so world.get_actors() reports the traffic that is actually rendered.",
+    "Description": "Synchronises Epic's MassTraffic intersection signals with CARLA traffic lights, bridges Mass ECS traffic and crowd entities with CARLA, tags FastGeoStreaming and MassVisualizer geometry for semantic segmentation, and drives real-time HDR rear-view and wing mirrors across CARLA vehicles.",
     "Category": "Simulation",
     "CreatedBy": "City Sample -> CARLA",
     "CanContainContent": false,
-    "IsBetaVersion": true,
+    "IsBetaVersion": false,
     "Installed": false,
     "Modules": [
         {

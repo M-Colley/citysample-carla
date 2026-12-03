@@ -30,7 +30,7 @@ bug in the code being edited.
 
 | to change | edit here | then |
 |---|---|---|
-| traffic-light sync, Mass bridge, FastGeo tagger | `plugins/CarlaMassBridge/` | re-integrate, **rebuild** |
+| traffic-light sync, Mass bridge, vehicle mirrors, FastGeo tagger | `plugins/CarlaMassBridge/` | re-integrate, **rebuild** |
 | anything in CARLA's `Carla` plugin or `LibCarla` | your CARLA checkout, then regenerate `patches/carla-1.0-citysample.patch` | re-integrate, **rebuild** |
 | a Python tool | `tools/` | nothing, it runs from here |
 | a PowerShell script | `tools/` | nothing |
@@ -154,7 +154,7 @@ are in the code comments too; this is the index.
 
 ```
 tools/                     Python converters and CARLA client checks; PowerShell drivers
-plugins/CarlaMassBridge/   traffic-light sync, Mass->CARLA bridge, and FastGeo semantic tagger
+plugins/CarlaMassBridge/   traffic-light sync, Mass->CARLA bridge, HDR vehicle mirrors, and FastGeo tagger
 CityRoadExport/            UE plugin, -run=ExportZoneGraph
 patches/                   CARLA 1.0 patch (carla-1.0-citysample.patch) + legacy 0.10 patch
 config/                    [CarlaTagger] label rules, appended to the project's DefaultGame.ini
