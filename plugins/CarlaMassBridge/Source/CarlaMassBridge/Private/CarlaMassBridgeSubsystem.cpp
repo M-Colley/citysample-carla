@@ -18,6 +18,7 @@
 #include "Carla/Util/BoundingBox.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/Pawn.h"
@@ -28,6 +29,8 @@
 #include "MassEntityManager.h"
 #include "MassEntitySubsystem.h"
 #include "MassMovementFragments.h"
+#include "MassRepresentationSubsystem.h"
+#include "MassRepresentationTypes.h"
 #include "MassSpawner.h"
 #include "MassTrafficFragments.h"
 #include "MassTrafficSubsystem.h"
@@ -106,26 +109,64 @@ namespace
     return false;
   }
 
-  // A generic saloon-ish box, in UNREAL CENTIMETRES. FBoundingBox is stored in
-  // UE units and converted to metres for the client, so metres here would ship
-  // a 2.4 cm car - which is exactly what the first run reported.
+  // Fallback dimensions in UNREAL CENTIMETRES when a Mass entity carries neither
+  // a valid StaticMeshDescHandle nor FMassTrafficVehicleSimulationParameters.
   const FVector kDefaultVehicleExtent(240.0f, 100.0f, 80.0f);
-
-  // Half-extents of an adult, also in centimetres: 0.6 m across, 1.8 m tall.
   const FVector kDefaultWalkerExtent(30.0f, 30.0f, 90.0f);
 
+  void ClassifyVehicleAssetName(const FString &AssetName,
+                                bool bIsTrailer,
+                                crp::CityObjectLabel &OutLabel,
+                                FString &OutTypeSuffix)
+  {
+    if (AssetName.Contains(TEXT("Bus"), ESearchCase::IgnoreCase))
+    {
+      OutLabel = crp::CityObjectLabel::Bus;
+      OutTypeSuffix = TEXT("bus");
+    }
+    else if (bIsTrailer || AssetName.Contains(TEXT("Trailer"), ESearchCase::IgnoreCase))
+    {
+      OutLabel = crp::CityObjectLabel::Truck;
+      OutTypeSuffix = TEXT("trailer");
+    }
+    else if (AssetName.Contains(TEXT("Truck"), ESearchCase::IgnoreCase) ||
+             AssetName.Contains(TEXT("Semi"), ESearchCase::IgnoreCase) ||
+             AssetName.Contains(TEXT("Delivery"), ESearchCase::IgnoreCase))
+    {
+      OutLabel = crp::CityObjectLabel::Truck;
+      OutTypeSuffix = TEXT("truck");
+    }
+    else if (AssetName.Contains(TEXT("Van"), ESearchCase::IgnoreCase))
+    {
+      OutLabel = crp::CityObjectLabel::Car;
+      OutTypeSuffix = TEXT("van");
+    }
+    else
+    {
+      OutLabel = crp::CityObjectLabel::Car;
+      OutTypeSuffix = TEXT("citysample");
+    }
+  }
+
   FActorDescription MakeMassProxyDescription(
-      UCarlaMassBridgeSubsystem::EProxyKind Kind)
+      UCarlaMassBridgeSubsystem::EProxyKind Kind,
+      const FString &TypeSuffix)
   {
     FActorDescription Description;
     // The prefix is load-bearing on the CLIENT: ActorFactory dispatches on the
     // type id, so "vehicle." builds a carla.Vehicle and "walker." a
-    // carla.Walker. It is also exactly why the Traffic Manager adopts the
-    // vehicles - see the warning in the header. Walkers are not adopted by the
-    // TM, but they are still read-only here: Epic's crowd owns their motion.
-    Description.Id = (Kind == UCarlaMassBridgeSubsystem::EProxyKind::Walker)
-                         ? TEXT("walker.mass.citysample")
-                         : TEXT("vehicle.mass.citysample");
+    // carla.Walker. Keeping "vehicle.mass." as the prefix preserves filter
+    // compatibility with existing scripts while distinguishing buses, trucks,
+    // vans, trailers, and passenger cars.
+    if (Kind == UCarlaMassBridgeSubsystem::EProxyKind::Walker)
+    {
+      Description.Id = TEXT("walker.mass.citysample");
+    }
+    else
+    {
+      const FString Suffix = TypeSuffix.IsEmpty() ? TEXT("citysample") : TypeSuffix;
+      Description.Id = FString::Printf(TEXT("vehicle.mass.%s"), *Suffix);
+    }
     Description.UId = 0u;
     return Description;
   }
@@ -134,6 +175,160 @@ namespace
 UCarlaEpisode *UCarlaMassBridgeSubsystem::GetEpisode() const
 {
     return UCarlaStatics::GetCurrentEpisode(GetWorld());
+}
+
+UCarlaMassBridgeSubsystem::FCachedMeshShape UCarlaMassBridgeSubsystem::ResolveEntityShape(
+    EProxyKind Kind,
+    const FEntityShapeHint &Shape)
+{
+    FCachedMeshShape Result;
+    if (Kind == EProxyKind::Walker)
+    {
+        const float R = (Shape.AgentRadiusCm > 10.0f && Shape.AgentRadiusCm < 120.0f)
+                            ? Shape.AgentRadiusCm
+                            : kDefaultWalkerExtent.X;
+        Result.LocalOrigin = FVector(0.0f, 0.0f, kDefaultWalkerExtent.Z);
+        Result.Extent = FVector(R, R, kDefaultWalkerExtent.Z);
+        Result.SemanticLabel = static_cast<uint8>(crp::CityObjectLabel::Pedestrians);
+        Result.TypeSuffix = TEXT("citysample");
+        Result.bValid = true;
+        return Result;
+    }
+
+    if (Shape.StaticMeshDescIndex != INDEX_NONE)
+    {
+        if (const FCachedMeshShape *Cached = StaticMeshDescShapeCache.Find(Shape.StaticMeshDescIndex))
+        {
+            if (Cached->bValid)
+            {
+                return *Cached;
+            }
+        }
+
+        if (UWorld *World = GetWorld())
+        {
+            if (UMassRepresentationSubsystem *RepSub = World->GetSubsystem<UMassRepresentationSubsystem>())
+            {
+                FMassInstancedStaticMeshInfoArrayView MeshInfos =
+                    RepSub->GetMutableInstancedStaticMeshInfos();
+                if (MeshInfos.IsValidIndex(Shape.StaticMeshDescIndex))
+                {
+                    const FStaticMeshInstanceVisualizationDesc &Desc =
+                        MeshInfos[Shape.StaticMeshDescIndex].GetDesc();
+                    const FTransform DescOffset =
+                        Desc.bUseTransformOffset ? Desc.TransformOffset : FTransform::Identity;
+
+                    FBox CombinedBox(ForceInit);
+                    FString BestAssetName;
+                    for (const FMassStaticMeshInstanceVisualizationMeshDesc &MeshEntry : Desc.Meshes)
+                    {
+                        const UStaticMesh *Mesh = MeshEntry.Mesh.Get();
+                        if (Mesh == nullptr)
+                        {
+                            continue;
+                        }
+                        const FTransform LocalToEntity = MeshEntry.LocalTransform * DescOffset;
+                        const FBox TransformedBox = Mesh->GetBoundingBox().TransformBy(LocalToEntity);
+                        if (TransformedBox.IsValid)
+                        {
+                            CombinedBox += TransformedBox;
+                        }
+                        if (BestAssetName.IsEmpty())
+                        {
+                            BestAssetName = Mesh->GetPathName();
+                        }
+                    }
+
+                    if (BestAssetName.IsEmpty() && Shape.HighResTemplateActorIndex != INDEX_NONE)
+                    {
+                        if (TSubclassOf<AActor> TemplateClass =
+                                RepSub->GetTemplateActorClass(Shape.HighResTemplateActorIndex))
+                        {
+                            BestAssetName = TemplateClass->GetPathName();
+                        }
+                    }
+
+                    if (CombinedBox.IsValid)
+                    {
+                        const FVector Ext = CombinedBox.GetExtent();
+                        if (Ext.X > 40.0f && Ext.Y > 30.0f && Ext.Z > 25.0f)
+                        {
+                            crp::CityObjectLabel Label = crp::CityObjectLabel::Car;
+                            FString Suffix = TEXT("citysample");
+                            ClassifyVehicleAssetName(BestAssetName, Shape.bIsTrailer, Label, Suffix);
+
+                            Result.LocalOrigin = CombinedBox.GetCenter();
+                            Result.Extent = Ext;
+                            Result.SemanticLabel = static_cast<uint8>(Label);
+                            Result.TypeSuffix = Suffix;
+                            Result.bValid = true;
+                            StaticMeshDescShapeCache.Add(Shape.StaticMeshDescIndex, Result);
+                            return Result;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback to MassTraffic simulation dimensions / template actor class when ISM desc is absent.
+    FString TemplateName;
+    if (UWorld *World = GetWorld())
+    {
+        if (UMassRepresentationSubsystem *RepSub = World->GetSubsystem<UMassRepresentationSubsystem>())
+        {
+            const int16 TemplateIdx = (Shape.HighResTemplateActorIndex != INDEX_NONE)
+                                          ? Shape.HighResTemplateActorIndex
+                                          : Shape.LowResTemplateActorIndex;
+            if (TemplateIdx != INDEX_NONE)
+            {
+                if (TSubclassOf<AActor> TemplateClass = RepSub->GetTemplateActorClass(TemplateIdx))
+                {
+                    TemplateName = TemplateClass->GetPathName();
+                }
+            }
+        }
+    }
+
+    crp::CityObjectLabel FallbackLabel = crp::CityObjectLabel::Car;
+    FString FallbackSuffix = TEXT("citysample");
+    ClassifyVehicleAssetName(TemplateName, Shape.bIsTrailer, FallbackLabel, FallbackSuffix);
+
+    float HalfLen = kDefaultVehicleExtent.X;
+    float HalfWid = kDefaultVehicleExtent.Y;
+    if (Shape.SimHalfLengthCm > 50.0f)
+    {
+        HalfLen = Shape.SimHalfLengthCm;
+    }
+    else if (Shape.AgentRadiusCm > 80.0f)
+    {
+        HalfLen = Shape.AgentRadiusCm;
+    }
+    if (Shape.SimHalfWidthCm > 35.0f)
+    {
+        HalfWid = Shape.SimHalfWidthCm;
+    }
+    const float HalfHeight = (FallbackLabel == crp::CityObjectLabel::Bus ||
+                              FallbackLabel == crp::CityObjectLabel::Truck ||
+                              HalfLen > 340.0f)
+                                 ? FMath::Clamp(HalfLen * 0.34f, 110.0f, 185.0f)
+                                 : FMath::Clamp(HalfWid * 0.78f, 70.0f, 105.0f);
+
+    if (HalfLen > 450.0f && FallbackLabel == crp::CityObjectLabel::Car)
+    {
+        FallbackLabel = crp::CityObjectLabel::Truck;
+        if (FallbackSuffix == TEXT("citysample"))
+        {
+            FallbackSuffix = Shape.bIsTrailer ? TEXT("trailer") : TEXT("truck");
+        }
+    }
+
+    Result.LocalOrigin = FVector(0.0f, 0.0f, HalfHeight);
+    Result.Extent = FVector(HalfLen, HalfWid, HalfHeight);
+    Result.SemanticLabel = static_cast<uint8>(FallbackLabel);
+    Result.TypeSuffix = FallbackSuffix;
+    Result.bValid = true;
+    return Result;
 }
 
 FVector UCarlaMassBridgeSubsystem::GetObserverLocation() const
@@ -171,8 +366,6 @@ FVector UCarlaMassBridgeSubsystem::GetObserverLocation() const
             return Spectator->GetActorLocation();
         }
     }
-    // No spectator yet (very early frames). The origin is a poor guess, but it
-    // is stable, and the next frame will have one.
     return FVector::ZeroVector;
 }
 
@@ -193,7 +386,8 @@ void UCarlaMassBridgeSubsystem::BeginFrame()
 void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
                                            const FTransform &Transform,
                                            const FVector &Velocity,
-                                           EProxyKind Kind)
+                                           EProxyKind Kind,
+                                           const FEntityShapeHint &Shape)
 {
     UCarlaEpisode *Episode = GetEpisode();
     if (Episode == nullptr)
@@ -210,7 +404,6 @@ void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
         CarlaActor = Episode->FindCarlaActor(*Existing);
         if (CarlaActor == nullptr)
         {
-            // Something else deregistered it; fall through and re-create.
             EntityToActorId.Remove(Entity);
             Existing = nullptr;
         }
@@ -219,18 +412,18 @@ void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
     if (Existing == nullptr)
     {
         const bool bWalker = (Kind == EProxyKind::Walker);
+        const FCachedMeshShape Resolved = ResolveEntityShape(Kind, Shape);
 
         TSet<crp::CityObjectLabel> Tags;
-        Tags.Add(bWalker ? crp::CityObjectLabel::Pedestrians
-                         : crp::CityObjectLabel::Car);
+        Tags.Add(static_cast<crp::CityObjectLabel>(Resolved.SemanticLabel));
 
         const FBoundingBox Box{
-            FVector::ZeroVector,
-            bWalker ? kDefaultWalkerExtent : kDefaultVehicleExtent,
+            Resolved.LocalOrigin,
+            Resolved.Extent,
             FRotator::ZeroRotator};
 
         CarlaActor = Episode->GetActorRegistry().RegisterDormant(
-            MakeMassProxyDescription(Kind),
+            MakeMassProxyDescription(Kind, Resolved.TypeSuffix),
             bWalker ? FCarlaActor::ActorType::Walker
                     : FCarlaActor::ActorType::Vehicle,
             Tags,
@@ -243,17 +436,10 @@ void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
         EntityToActorId.Add(Entity, CarlaActor->GetActorId());
     }
 
-    // Refresh the dormant state. Every read path - GetActorLocalTransform,
-    // GetActorVelocity, FWorldObserver_GetDormantActorState - serves from here
-    // when the actor is dormant, so this is the whole update.
     if (FActorData *Data = CarlaActor->GetActorData())
     {
         const FVector NewLocation = Transform.GetLocation();
 
-        // MassTraffic vehicles do not carry FMassVelocityFragment - that lives
-        // on obstacles - so the query's optional read comes back empty and the
-        // reported speed was a flat 0 km/h. Differentiate the transform
-        // instead, which works whatever fragments an entity happens to have.
         FVector DerivedVelocity = Velocity;
         if (DerivedVelocity.IsNearlyZero())
         {
@@ -261,10 +447,6 @@ void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
             if (const FMassProxyMotion *Prev = EntityMotion.Find(Entity))
             {
                 const double Dt = Now - Prev->Time;
-                // Reject nonsense rather than publishing it. Mass recycles
-                // entity handles and LOD churn teleports an entity's transform,
-                // so a naive delta produces spikes of hundreds of km/h. Only
-                // trust a sane frame interval and a plausible displacement.
                 constexpr double kMaxSpeedCmS = 4000.0;   // 144 km/h
                 if (Dt > 1.0 / 240.0 && Dt < 0.5)
                 {
@@ -279,9 +461,9 @@ void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
         }
 
         Data->Location = FDVector(NewLocation);
-        Data->Rotation = Transform.GetRotation();   // FActorData::Rotation is FQuat
+        Data->Rotation = Transform.GetRotation();
         Data->Scale = Transform.GetScale3D();
-        Data->Velocity = DerivedVelocity;           // UE cm/s, converted client-side
+        Data->Velocity = DerivedVelocity;
     }
 }
 
@@ -293,8 +475,6 @@ void UCarlaMassBridgeSubsystem::EndFrame()
         return;
     }
 
-    // Entities that vanished this frame (LOD churn, despawn, or simply beyond
-    // the proxy cap) must not linger as frozen actors.
     TArray<FMassEntityHandle> Stale;
     for (const TPair<FMassEntityHandle, uint32> &Pair : EntityToActorId)
     {
@@ -477,9 +657,6 @@ void UCarlaMassBridgeSubsystem::ApplyMassPopulationToggles()
                 }
                 Spawner->DoDespawning();
                 Spawner->ScaleSpawningCount(DesiredCrowdScale);
-                // Always call DoSpawning(), even for 0.0f: AMassSpawner::DoDespawning()
-                // does not cancel an in-flight BeginPlay StreamingHandle, whereas
-                // DoSpawning() cancels it and short-circuits on Count <= 0.
                 Spawner->DoSpawning();
                 ++UpdatedCrowd;
             }
@@ -676,6 +853,7 @@ void UCarlaMassBridgeSubsystem::Deinitialize()
     bMassCrowdDisabledApplied = false;
     AppliedCrowdDensityScale = -1.0f;
     TaggedMassVisualizers.Reset();
+    StaticMeshDescShapeCache.Reset();
     RemoveAllObstacleEntities();
     ObstacleArchetype.Reset();
     RemoveAllProxies();
