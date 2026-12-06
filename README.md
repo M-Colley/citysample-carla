@@ -21,7 +21,7 @@ You can stop after Part A if you only need the road network, or continue through
 | **[Part A — Road network](#2-part-a--extract-the-road-network)** | `Small_City_LVL` and `Big_City_LVL` exported as ASAM **OpenDRIVE** (`.xodr`) with signals, signs, speed limits, and crosswalks. Runs in any CARLA (`generate_opendrive_world`). | Stock UE 5.8 + City Sample + Python 3.10+ |
 | **[Part B — Full city server](#3-part-b--run-city-sample-as-a-carla-10-server)** | CARLA 1.0 serving the City Sample levels directly — Nanite/Lumen buildings, props, Mass traffic & crowd, pedestrian navmeshes, and full sensor suite. | Also needs CARLA 1.0 + CARLA's UE 5.8 fork built from source (~385 GB disk, 64 GB RAM) |
 
-### Supported Maps (CARLA 1.0, `v1.3.0`)
+### Supported Maps (CARLA 1.0, `v1.4.0`)
 
 | Map | Footprint | Roads & Junctions | Signals & Curbside Signs | Pedestrian NavMesh |
 |---|---|---|---|---|
@@ -188,12 +188,16 @@ Useful server flags (`Run-CarlaCity.ps1`):
 | `-Map Big_City_LVL` | `Small_City_LVL` | Serve the full `4.16 × 4.99 km` city instead of Small City |
 | `-Quality Medium` (or `Low`) | `Epic` | Lower UE5 scalability to raise FPS with multi-camera rigs |
 | `-RenderOffScreen` | off | Headless off-screen rendering |
-| `carla.MassBridge.SyncTrafficLights` | `1` | Synchronise MassTraffic and CARLA signals (`1`: Mass -> CARLA with pure-CARLA fallback; `2`: CARLA -> Mass; `0`: off) |
+| `carla.MassBridge.SyncTrafficLights` | `1` | Synchronise MassTraffic, MassCrowd crosswalks, and CARLA signals (`1`: Mass -> CARLA with pure-CARLA fallback; `2`: CARLA -> Mass; `0`: off) |
 | `carla.MassBridge.ActuateSignalisedIntersections` | `1` | Keep signalised Mass phases actuated before `EndPhysics` so light traffic never skips `3 s` Yellow intervals |
 | `carla.MassBridge.HideDuplicateCarlaTrafficLights` | `0` | Hide CARLA's spawned kerbside pole meshes when bound to an authored overhead Mass light (keeps trigger boxes) |
-| `-ExecCmds "carla.MassBridge.Enable 1"` | `0` | Mirror Epic's nearest 150 Mass vehicles + 100 walkers into `world.get_actors()` |
+| `carla.MassBridge.EnforceStopSigns` | `1` | Enforce mandatory stop-and-yield behaviour across OpenDRIVE `<signal type="206">` signs and streamed `FastGeo` `SM_StopSign_A` props |
+| `-ExecCmds "carla.MassBridge.Enable 1"` | `0` | Mirror Epic's nearest 150 Mass vehicles/trailers (with exact per-mesh 3D boxes and `Car`/`Truck`/`Bus` classes) + 100 walkers into `world.get_actors()` |
 | `carla.MassBridge.FollowHero` | `1` | Center mirrored Mass proxies on `role_name="hero"` (falls back to spectator) |
 | `carla.MassBridge.ExportCarlaObstacles` | `1` | Publish CARLA vehicles & walkers as `FMassTrafficObstacleTag` entities so MassTraffic brakes for them |
+| `carla.MassBridge.TrafficSafety` | `1` | Recycle overlapping or unstoppably close Mass vehicles on CARLA spawn, clamp swept cross-traffic speeds, cancel cut-ins, and recycle stalled intersection cars |
+| `carla.MassBridge.ExposeParkedVehicles` | `1` | Publish all citywide `FMassTrafficParkedVehicleTag` vehicles into `world.get_environment_objects()` |
+| `carla.MassBridge.PedestrianCollision` | `1` | Fire CARLA `sensor.other.collision` events (`walker.mass.citysample`, `Pedestrians` = `12`) when a CARLA vehicle contacts `MassCrowd` walkers |
 | `carla.MassBridge.DisableMassTraffic` | `0` | Despawn ambient MassTraffic & parked vehicles from `-ExecCmds` (switches overhead lights to `CARLA -> Mass`) |
 | `carla.MassBridge.DisableMassCrowd` | `0` | Despawn ambient MassCrowd pedestrians from `-ExecCmds` |
 | `carla.MassBridge.CrowdDensityScale` | `-1` | Scale ambient MassCrowd pedestrian spawners from `-ExecCmds` or live (e.g. `0.05` for 5 % crowd, `0` to despawn, `-1` untouched) |
@@ -203,6 +207,7 @@ Useful server flags (`Run-CarlaCity.ps1`):
 | `carla.Mirrors.Enable` | `1` | Attach real-time HDR rear-view & wing-mirror render targets to active CARLA vehicles (`MaxVehicles`, `ResolutionScale`, `Brightness`) |
 | `carla.Weather.KeepFallbackSkyOnLitMaps` | `0` | Keep CARLA's `BP_Carla_Sky` even when the map already owns a directional sun light |
 | `carla.Streaming.HeroRadiusCm` | engine default | Override the hero vehicle's World Partition streaming radius (or set `world_settings.tile_stream_distance` live from Python) |
+| `role_name="streaming_anchor[:<m>]"` / `carla.Streaming.Pin` | `250 m` | Attach a World Partition streaming source to any CARLA actor (or pin `X_cm Y_cm Z_cm [Radius_cm]`) to stream distant cells for `world.cast_ray()` without moving `hero` or `spectator` |
 
 *(Note: pass multiple `-ExecCmds` separated by commas in PowerShell, e.g. `-ExecCmds "carla.MassBridge.Enable 1","carla.Streaming.HeroRadiusCm 60000"`.)*
 
@@ -230,19 +235,19 @@ python %CARLA_DIR%/PythonAPI/examples/nvidia/nurec/nurec_runner.py --port 2000 -
 
 ---
 
-## 5. Measured Validation (`v1.3.0` on CARLA 1.0)
+## 5. Measured Validation (`v1.4.0` on CARLA 1.0)
 
-All figures below were measured on the live CARLA `1.0` server (`3ea166118d2c` / UE 5.8 `b76fce0e3bcb`) with default `SyncTrafficLights=1`, default `FastGeoTagger=1`, default `Mirrors=1`, default native-sun lighting, and `MassBridge` enabled:
+All figures below were measured on the live CARLA `1.0` server (`3ea166118d2c` / UE 5.8 `b76fce0e3bcb`) with default `SyncTrafficLights=1`, default `EnforceStopSigns=1`, default `TrafficSafety=1`, default `ExposeParkedVehicles=1`, default `PedestrianCollision=1`, default `FastGeoTagger=1`, default `Mirrors=1`, default native-sun lighting, and `MassBridge` enabled:
 
 | Check | Tool | `Small_City_LVL` | `Big_City_LVL` |
 |---|---|---|---|
 | **Multi-Lane Routing & Crosswalks** | `carla_probe.py` | `2,981` roads (`236` multi-lane · `23,536` lane-change wps) · `1,096` crosswalks (`0.00 m` err) · `200/200` 500 m drives | `21,712` roads (`1,312` multi-lane · `158,358` lane-change wps) · `8,310` crosswalks (`0.00 m` err) · `200/200` 500 m drives |
-| **Traffic Light Sync & Exposure** | `carla_traffic_lights.py --verify-sync` | **`355/355` bound** (`106` groups frozen) · **`0` red-light violations** · RGB `mean=75.3/255` (`0.00 %` white-saturated) | **`2,175/2,176` bound** (`619` groups frozen) · **`0` red-light violations** · RGB `mean=69.5/255` (`0.00 %` white-saturated) |
-| **Traffic Manager + Two-Way Mass** | `carla_mass_bridge.py` | Live TM mid-block lane changes (`-1 -> -2`) · Mass brakes **`75.6 -> 0.0 km/h`** behind `hero` · `250` Mass proxies (`destroy()` guarded) | Live TM mid-block lane changes (`-1 -> -2`) · Mass brakes **`38.3 -> 0.1 km/h`** behind `hero` · up to **`79 km/h`** on freeways + `250` Mass proxies |
-| **Curbside Signs & Speed Limits** | `carla_traffic_lights.py` | `193` stop · `2` yield · `197` speed (`30 -> 50 km/h` live trigger) · `0` lane overlaps | `2,109` stop · `7` yield · `1,357` speed (`30 -> 50 km/h` live trigger) · `0` lane overlaps |
+| **Traffic Light Sync (Modes 1 & 2)** | `carla_traffic_lights.py --verify-sync` | **`355/356` bound** (`218` phases across `106` groups) · **`0` red-light violations** · Mode 2 `6/6` skewed arms + crosswalks synced · RGB `mean=75.3/255` | **`2,175/2,176` bound** (`619` groups frozen) · **`0` red-light violations** · RGB `mean=69.5/255` (`0.00 %` white-saturated) |
+| **Traffic Manager, Mass Bounds & Safety** | `carla_mass_bridge.py` | `10` distinct 3D vehicle boxes (`4.37-6.39 m`) · `1,924` citywide parked cars in `get_environment_objects()` · `0` spawn rear-ends (`42.3 km/h` approach) · `MassCrowd` collision sensor **PASS** | Live TM mid-block lane changes (`-1 -> -2`) · Mass brakes **`38.3 -> 0.1 km/h`** behind `hero` · up to **`79 km/h`** on freeways + per-mesh 3D Mass proxies |
+| **STOP Signs, Curbside Signs & Speed Limits** | `UCarlaStopSignSubsystem` / `carla_traffic_lights.py` | `199` OpenDRIVE stop + `195` bound `SM_StopSign_A` props (`26.3 km/h -> 0.00 m/s -> 4.80 m/s` live TM stop & resume) · `197` speed (`30 -> 50 km/h`) · `0` lane overlaps | `2,109` stop · `7` yield · `1,357` speed (`30 -> 50 km/h` live trigger) · `0` lane overlaps |
 | **Vehicle Mirrors & Reflections** | `UCarlaVehicleMirrorSubsystem` | **`3/3` mirrors** (`center`, `left`, `right`) on `TeslaModel3`, `LincolnMKZ`, and `DodgeCharger` · mirror segmentation `Car` (`14`) | Same `UCarlaVehicleMirrorSubsystem` (`carla.Mirrors.Enable=1`) + `300 m` behind-camera BVH retention |
 | **Camera Segmentation** | `segmentation_census.py` | **`0.0 %` `Unlabeled`** across Run 1 & Run 2 (`Sky` = `11`, `Car`, `Truck`, `Pedestrians`, `0.00 %` `R > 29`) | **`0.4 %` `Unlabeled`** settled across Run 1 & Run 2 (`6.8 %` `Sky`, `Car`, `Truck`, `Pedestrians`, `0.00 %` `R > 29`) |
-| **LiDAR, Radar & Ray Queries** | `verify_sensors.py` | Semantic LiDAR `273,276` pts (**`1.49 %` `Unlabeled`**), `260,422` ego-attached (`0` self-hits), radar `2,674`, `cast_ray` + `ground_projection` **PASS** | Semantic LiDAR `178,356` pts (**`1.96 %` `Unlabeled`**), `218,904` ego-attached (`0` self-hits), radar `470`, `cast_ray` + `ground_projection` **PASS** |
+| **LiDAR, Radar & Remote Streaming** | `verify_sensors.py` | Semantic LiDAR `273,276` pts (**`1.49 %` `Unlabeled`**), `0` self-hits, radar `2,674`, remote `streaming_anchor` `cast_ray` at `1,017.7 m` **PASS** (`Roads` = `1`) | Semantic LiDAR `178,356` pts (**`1.96 %` `Unlabeled`**), `218,904` ego-attached (`0` self-hits), radar `470`, `cast_ray` + `ground_projection` **PASS** |
 | **Pedestrians (Measured Sidewalks)** | `carla_walkers.py` | `1` walkable island (`100 %`) · `20/20` random nav points · **`30/30` walkers moving** (median `21.0 m`) | `1` walkable island (`100 %`) · `20/20` random nav points · **`29/30` walkers moving** (median `20.9 m`) |
 
 ---
@@ -257,12 +262,12 @@ CityRoadExport (-run=ExportZoneGraph)
 ```
 
 - **Road semantics stay in Python**: The C++ `CityRoadExport` commandlet only serializes Epic's `FZoneGraphStorage` (which is not exposed to UE Python). Every conversion stage in `tools/` has `--selftest` and needs no C++ rebuild to iterate.
-- **`CarlaMassBridge` (`plugins/CarlaMassBridge/`)**: Contains the bi-directional `MassTraffic <-> CARLA` traffic light synchroniser (`UCarlaTrafficLightActuationProcessor` and `UCarlaTrafficLightSyncProcessor`), the Mass ECS to CARLA dormant-actor bridge, real-time HDR vehicle rear-view and wing mirrors (`UCarlaVehicleMirrorSubsystem`), dynamic `AMassVisualizer` ISM semantic tagging, and the `FastGeoStreaming` semantic tagger (`FObjectKey`-memoized).
+- **`CarlaMassBridge` (`plugins/CarlaMassBridge/`)**: Contains the bi-directional `MassTraffic <-> CARLA` traffic light and crosswalk synchroniser (`UCarlaTrafficLightActuationProcessor` and `UCarlaTrafficLightSyncProcessor`), mandatory STOP-sign enforcement (`UCarlaStopSignSubsystem`), the Mass ECS to CARLA dormant-actor bridge with per-mesh 3D vehicle/trailer bounds (`UCarlaMassBridgeSubsystem`), spawn and cross-traffic safety guards (`UCarlaMassTrafficSafetySubsystem`), citywide parked-vehicle environment objects and remote streaming anchors (`UCarlaParkedVehiclesAndStreamingSubsystem`), `MassCrowd` collision-sensor detection (`UCarlaMassPedestrianCollisionSubsystem`), real-time HDR vehicle rear-view and wing mirrors (`UCarlaVehicleMirrorSubsystem`), dynamic `AMassVisualizer` ISM semantic tagging, and the `FastGeoStreaming` semantic tagger (`FObjectKey`-memoized).
 - **Where to edit**: `Integrate-CarlaIntoCitySample.ps1` copies plugins into `<CitySample>/Plugins/`. Always edit `plugins/CarlaMassBridge/` here or C++ files in `$CARLA_DIR` (regenerating `patches/carla-1.0-citysample.patch`), then re-integrate and rebuild; avoid editing `<CitySample>/Plugins/` directly.
 
 ```
 CityRoadExport/             UE 5.8 commandlet plugin (-run=ExportZoneGraph)
-plugins/CarlaMassBridge/    Traffic light sync, Mass -> CARLA bridge, HDR vehicle mirrors, and FastGeo tagger
+plugins/CarlaMassBridge/    Traffic light & STOP sync, Mass bridge/safety/collision/parked cars, streaming anchors, HDR mirrors, and FastGeo tagger
 patches/                    CARLA 1.0 patch (carla-1.0-citysample.patch) + legacy 0.10 patch
 config/                     [CarlaTagger] asset-path semantic label rules
 tools/                      Python converters ([--selftest]), verification clients, and PowerShell build/run drivers

@@ -24,17 +24,23 @@ spectator pawn, defaulting to `carla.Streaming.HeroRadiusCm` /
   **`0.0 %–0.2 %`** on `Small_City_LVL` and **`0.4 %`** on `Big_City_LVL` once
   nearby cells load (~20–25 s).
 - **Ray-cast queries outside streamed cells**: Calling `world.cast_ray()` or
-  `ground_projection()` at coordinates beyond the active streaming radius hits
-  unloaded space (or a flat fallback). Move `hero` or the spectator to the target
-  area and tick briefly before querying distant coordinates.
+  `ground_projection()` beyond active streaming sources hits unloaded HLOD space
+  unless a streaming source covers that region. Spawn any lightweight CARLA actor
+  with `role_name="streaming_anchor"` (or `"streaming_anchor:300"` for a `300 m`
+  radius) or run `carla.Streaming.Pin <X_cm> <Y_cm> <Z_cm> [Radius_cm]` to stream
+  remote districts without moving `hero` or the spectator (`UCarlaParkedVehiclesAndStreamingSubsystem`).
 
 ### 1.2 Mass ECS proxies are read-only and bounded around `hero`
 City Sample's ambient vehicles and crowd run in Epic's **Mass ECS**, not as
 standard UE `AActor`s:
-- **Spatial window**: When `-ExecCmds "carla.MassBridge.Enable 1"` is passed,
-  `CarlaMassBridge` mirrors up to `150` vehicles (`carla.MassBridge.MaxProxies`)
-  and `100` pedestrians (`carla.MassBridge.MaxWalkers`) nearest `role_name="hero"`
-  (or nearest the spectator when no `hero` exists; `carla.MassBridge.FollowHero`).
+- **Spatial window & citywide parked cars**: When `-ExecCmds "carla.MassBridge.Enable 1"` is passed,
+  `CarlaMassBridge` mirrors up to `150` dynamic vehicles/trailers (`carla.MassBridge.MaxProxies`,
+  with per-mesh 3D bounding boxes and `Car`/`Truck`/`Bus` classes) and `100` pedestrians
+  (`carla.MassBridge.MaxWalkers`) nearest `role_name="hero"` (or nearest the spectator
+  when no `hero` exists; `carla.MassBridge.FollowHero`). Stationary Epic parked cars
+  (`FMassTrafficParkedVehicleTag`) are published across the entire map from startup via
+  `world.get_environment_objects(carla.CityObjectLabel.Car)` (`carla.MassBridge.ExposeParkedVehicles 1`,
+  `1,924` parked vehicles on `Small_City_LVL`).
 - **Read-only control**: Proxies live in CARLA's dormant ID range
   (`>= 0x80000000`). Calling `apply_control()` or `set_autopilot()` on a `.mass.`
   actor does not steer Epic's Mass entity.
@@ -105,6 +111,10 @@ If you modify the C++ plugins or Python converters, keep these invariants in min
 | AVs ran visible red lights in light traffic (`MassTraffic` vs. CARLA signal desync, skipped Yellow phases, and `3.0 m` stop-line boxes on `50-90 km/h` arterials) | `UCarlaTrafficLightActuationProcessor` (`EndPhysicsIntersectionBehavior`) repairs `RetimeIntersectionPeriods` flags and actuates signalised phases; `UCarlaTrafficLightSyncProcessor` (`SyncTrafficLights=1` default) freezes CARLA timers, mirrors live `FMassTrafficLight` states (`355/355` on `Small_City_LVL`, `2,175/2,176` across `619` groups on `Big_City_LVL`), extends stop-line trigger boxes to `[s_sig - 10 m, s_sig + 1 m]`, and falls back to `CARLA -> Mass` when `DisableMassTraffic 1` is set: **`0` red-light violations** | `tools/carla_traffic_lights.py --verify-sync` |
 | Blinding-white RGB viewport from competing `BP_Carla_Sky` sun ([carla#9866](https://github.com/carla-simulator/carla/issues/9866)) | `ACarlaGameModeBase` detects existing non-CARLA `UDirectionalLightComponent` suns and suppresses `BP_Carla_Sky` automatically (`KeepFallbackSkyOnLitMaps=0` default): **`0.00 %` white saturation** out of the box | `tools/carla_traffic_lights.py --verify-sync` |
 | Non-functional rear-view and wing mirrors (matte/un-tilted CARLA vehicle mirror polygons, `r.RayTracing.Culling=3`, `r.RayTracing.Geometry.InstancedStaticMeshes=0`, `MaxIterations=128`, and `LightingMode=0`) | `UCarlaVehicleMirrorSubsystem` (`carla.Mirrors.Enable=1`) extracts left, center, and right mirror panes across CARLA vehicles and drives linear HDR `USceneCaptureComponent2D` render targets while preserving `Car` (`14`) segmentation labels; `Integrate-CarlaIntoCitySample.ps1` enables behind-camera BVH retention, ISM ray tracing, and reflection Hit Lighting | `UCarlaVehicleMirrorSubsystem` |
+| `SyncTrafficLights 2` skewed-junction lane clobbering & independent `MassCrowd` crosswalk timers ([#4](https://github.com/M-Colley/citysample-carla/issues/4)) | `UCarlaTrafficLightSyncProcessor` partitions intersection lanes 1-to-1 across CARLA signals, holds `PeriodTimeRemaining` in Mode 2, and gates `UMassCrowdSubsystem` crosswalks from conflicting CARLA phases; `add_signals_to_xodr.py` splits skewed 3-arm controllers into distinct phases | `UCarlaTrafficLightSyncProcessor` |
+| CARLA Traffic Manager cars drove through visible STOP signs (`JUNCTION_LOOK_AHEAD = 5 m`, `3 m` stop boxes, and `FastGeo` `SM_StopSign_A` props) ([#5](https://github.com/M-Colley/citysample-carla/issues/5)) | `UCarlaStopSignSubsystem` (`EnforceStopSigns=1`) extends stop trigger boxes `11 m` upstream, binds streamed `SM_StopSign_A` props, and holds approaching CARLA cars on `Red` until stopped (`0.00 m/s` measured) before releasing to `Green` | `UCarlaStopSignSubsystem` |
+| Uniform `4.8 x 2.0 x 1.6 m` bounding box across all mirrored Mass vehicles, missing parked cars in CARLA API, and silent `sensor.other.collision` on `MassCrowd` pedestrians ([#6](https://github.com/M-Colley/citysample-carla/issues/6), [#8](https://github.com/M-Colley/citysample-carla/issues/8), [#9](https://github.com/M-Colley/citysample-carla/issues/9)) | Per-mesh 3D bounds + trailer mirroring in `UCarlaMassBridgeSubsystem`, citywide `FMassTrafficParkedVehicleTag` publishing + `streaming_anchor` World Partition pins in `UCarlaParkedVehiclesAndStreamingSubsystem`, and swept OBB-vs-capsule `OnActorHit` events in `UCarlaMassPedestrianCollisionSubsystem` | `carla_mass_bridge.py` |
+| Spawn-zone rear-ends and unsignalised cross-traffic collisions with `MassTraffic` ([#7](https://github.com/M-Colley/citysample-carla/issues/7)) | `UCarlaMassTrafficSafetySubsystem` recycles overlapping or unstoppably close Mass vehicles on CARLA spawn, clamps swept 2.0 s cross-traffic speeds, cancels cut-in lane changes, and recycles stalled intersection cars | `UCarlaMassTrafficSafetySubsystem` |
 | `AMassVisualizer` ISM vehicles/pedestrians untagged, dormant `.mass.` proxies accepted `destroy()`, and `CarlaFastGeoTagger` re-swept unregistered containers | `UCarlaMassBridgeSubsystem` tags `AMassVisualizer` ISM components every `0.5 s`; `ActorDispatcher` and `CarlaRecorder` guard `>= DORMANT_ID_BASE`; `CarlaFastGeoTagger` filters `Container->IsRegistered()` | `tools/segmentation_census.py` |
 | `get_required_files` ignored `Saved/Nav/`, `GetRandomLocation` failed without sidewalk polys, and `RoadParser` dropped `<link>` `elementType` ([carla#9869](https://github.com/carla-simulator/carla/issues/9869), [#9870](https://github.com/carla-simulator/carla/issues/9870), [#9871](https://github.com/carla-simulator/carla/issues/9871)) | All three fixed in `patches/carla-1.0-citysample.patch` (`CarlaServer.cpp`, `Navigation.cpp`, `RoadParser.cpp`, `MapBuilder.cpp`) | `tools/carla_walkers.py` |
 | Ray-cast sensors (LiDAR, radar, `cast_ray`) returned 0 hits or ego self-hits | Named collision channels 8–10 (`SensorObject`, `SensorTrace`, `OverlapChannel`) & `GetOwner()` ignore ([carla#10365](https://github.com/carla-simulator/carla/issues/10365), [PR #10371](https://github.com/carla-simulator/carla/pull/10371)) | `tools/verify_sensors.py` |
