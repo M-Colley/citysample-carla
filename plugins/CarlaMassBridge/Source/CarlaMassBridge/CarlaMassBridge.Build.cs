@@ -55,6 +55,7 @@ public class CarlaMassBridge : ModuleRules
 
         PrivateDependencyModuleNames.AddRange(new string[]
         {
+            "MassActors",
             "MassMovement",
             "MassSimulation",
             // Epic's pedestrians. FMassCrowdTag lives in MassCrowdFragments.h,
