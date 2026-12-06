@@ -92,6 +92,20 @@ private:
         double HoldYellowUntilWorldTime = -1.0;
     };
 
+    struct FCrosswalkRecord
+    {
+        int32 CrosswalkLaneIndex = INDEX_NONE;
+        TArray<int32> WaitingLaneIndices;
+        TArray<FZoneGraphTrafficLaneData *> ConflictingVehicleLanes;
+    };
+
+    struct FBoundIntersectionInfo
+    {
+        FMassEntityHandle Entity;
+        TArray<FZoneGraphTrafficLaneData *> AllVehicleLanes;
+        TArray<FCrosswalkRecord> Crosswalks;
+    };
+
     void RebuildBindingsIfNeeded(UWorld *World,
                                  FMassEntityManager &EntityManager,
                                  FMassExecutionContext &Context);
@@ -101,6 +115,7 @@ private:
     FMassEntityQuery IntersectionQuery;
 
     TArray<FSignalBinding> Bindings;
+    TArray<FBoundIntersectionInfo> BoundIntersections;
     TSet<TWeakObjectPtr<ATrafficLightGroup>> ManagedGroups;
     TSet<FObjectKey> ResizedTriggerBoxes;
     TWeakObjectPtr<UWorld> BoundWorld;
