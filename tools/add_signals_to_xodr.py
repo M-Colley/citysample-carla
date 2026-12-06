@@ -714,7 +714,7 @@ def emit_stop_signs(root: ET.Element, approaches, signalised_junctions,
                 actions[i] = "free" if i in free_indices else "yield"
         elif emit_yields and len(sides) == 2:
             hdg_diff = abs(_ang_diff(sides[0]["hdg"], sides[1]["hdg"]))
-            if hdg_diff < math.radians(65):
+            if hdg_diff < math.radians(55):
                 # Acute slip-lane / Y-merge: major corridor flows freely, minor/rightmost yields.
                 if side_meta[0][1] != side_meta[1][1]:
                     yield_i = 0 if side_meta[0][1] < side_meta[1][1] else 1
@@ -727,17 +727,6 @@ def emit_stop_signs(root: ET.Element, approaches, signalised_junctions,
                     yield_i = 0 if l0 < l1 else 1
                 actions[yield_i] = "yield"
                 actions[1 - yield_i] = "free"
-        elif emit_yields and len(sides) == 3:
-            # Minor local-street stem meeting a continuous higher-speed main
-            # street (two opposing major arms ~180 deg apart at max_spd > min_spd):
-            # major road flows freely, minor stem gets a Yield sign.
-            min_spd = min(spd for _, spd in side_meta)
-            major_idx = [i for i, (_, spd) in enumerate(side_meta) if spd == max_spd and spd > min_spd]
-            if len(major_idx) == 2:
-                opp = abs(abs(_ang_diff(sides[major_idx[0]]["hdg"], sides[major_idx[1]]["hdg"])) - math.pi)
-                if opp < math.radians(30):
-                    for i in range(3):
-                        actions[i] = "free" if i in major_idx else "yield"
 
         j_had_stop = j_had_yield = False
         for side, act in zip(sides, actions):
@@ -750,6 +739,11 @@ def emit_stop_signs(root: ET.Element, approaches, signalised_junctions,
             sname = "YieldSign" if is_yield else "StopSign"
             sid = f"{prefix}{jid}_{host.road_id}"
             s_pos, t = clear_curb_pose(host, surface_grid)
+            # Keep stop/yield trigger s within 5 m of the stop line even on flared corners
+            # so UStopSignComponent never places its trigger box far upstream of the junction.
+            s_stopline = max(0.0, host.length - STOPLINE_SETBACK_M)
+            if s_stopline - s_pos > 3.0:
+                s_pos = max(0.0, host.length - 5.0)
 
             signals = host.road.find("signals")
             if signals is None:
@@ -1313,6 +1307,48 @@ def selftest() -> int:
         fails.append(f"on-ramp road 2 should get a Yield sign ({YIELD_SIGN_TYPE}), got {r2_types}")
     if SPEED_LIMIT_TYPE not in r3_types:
         fails.append(f"outgoing motorway road 3 should get a SpeedLimit sign ({SPEED_LIMIT_TYPE}), got {r3_types}")
+
+    # Urban 3-arm unsignalised T-junction (50 km/h arterial + 30 km/h side street):
+    # all urban arms below motorway speed (< 80 km/h) receive STOP signs (206).
+    urb_xml = f"""
+      <road name="art1" length="50.0" id="1" junction="-1">
+        <link><successor elementType="junction" elementId="9"/></link>
+        <type s="0.0" type="town"><speed max="50" unit="km/h"/></type>
+        <planView><geometry s="0.0" x="-50.0" y="0.0" hdg="0.0" length="50.0">
+          <paramPoly3 aU="0.0" bU="50.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <lanes><laneOffset s="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          <laneSection s="0.0"><right><lane id="-1" type="driving" level="false">
+          <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane></right></laneSection>
+        </lanes>
+      </road>
+      <road name="art2" length="50.0" id="2" junction="-1">
+        <link><successor elementType="junction" elementId="9"/></link>
+        <type s="0.0" type="town"><speed max="50" unit="km/h"/></type>
+        <planView><geometry s="0.0" x="50.0" y="4.0" hdg="{math.pi}" length="50.0">
+          <paramPoly3 aU="0.0" bU="50.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <lanes><laneOffset s="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          <laneSection s="0.0"><right><lane id="-1" type="driving" level="false">
+          <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane></right></laneSection>
+        </lanes>
+      </road>
+      <road name="stem" length="50.0" id="3" junction="-1">
+        <link><successor elementType="junction" elementId="9"/></link>
+        <type s="0.0" type="town"><speed max="30" unit="km/h"/></type>
+        <planView><geometry s="0.0" x="0.0" y="-50.0" hdg="{math.pi / 2}" length="50.0">
+          <paramPoly3 aU="0.0" bU="50.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <lanes><laneOffset s="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          <laneSection s="0.0"><right><lane id="-1" type="driving" level="false">
+          <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane></right></laneSection>
+        </lanes>
+      </road>"""
+    r8 = ET.fromstring(f"<OpenDRIVE>{urb_xml}<junction id=\"9\" name=\"j9\"/></OpenDRIVE>")
+    emit_stop_signs(r8, collect_approaches(r8), set(), surface_grid=RoadSurfaceGrid(r8))
+    urb_stops = [sg.get("type") for sg in r8.findall("road/signals/signal")]
+    if urb_stops != [STOP_SIGN_TYPE, STOP_SIGN_TYPE, STOP_SIGN_TYPE]:
+        fails.append(f"urban 3-arm T-junction should emit 3 STOP signs ({STOP_SIGN_TYPE}), got {urb_stops}")
 
     if fails:
         print("SELFTEST FAILED")
