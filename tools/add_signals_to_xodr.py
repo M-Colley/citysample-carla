@@ -495,17 +495,53 @@ def _ang_diff(a: float, b: float) -> float:
 
 
 def phase_of(sides) -> dict:
-    """Split a junction's approaches into two phases so opposing arms run
-    together. Bearings are taken modulo 180 degrees: an approach and the one
-    facing it across the junction differ by ~180 and belong to one phase."""
-    if not sides:
+    """Assign each approach side of a signalised junction to a controller phase.
+
+    Truly opposing arms (~180 deg apart, within 35 deg) share a phase so
+    through-corridors run together, while converging skewed arms (such as a
+    39-55 deg T-stem meeting a diagonal boulevard at Small City junctions
+    10057, 10078, and 10137) receive separate phases instead of collapsing all
+    three arms into a single permanent-green controller."""
+    n = len(sides)
+    if n == 0:
         return {}
-    base = sides[0]["hdg"]
-    out = {}
-    for i, s in enumerate(sides):
-        d = abs(_ang_diff(s["hdg"], base)) % math.pi
-        # Within 45 deg of the reference axis (or of its opposite) -> phase 0.
-        out[i] = 0 if (d < math.radians(45) or d > math.radians(135)) else 1
+    if n == 1:
+        return {0: 0}
+
+    opp_tol = math.radians(35)
+    same_tol = math.radians(22)
+    out: dict[int, int] = {}
+    next_phase = 0
+
+    for i in range(n):
+        if i in out:
+            continue
+        ph = next_phase
+        next_phase += 1
+        out[i] = ph
+        hdg_i = sides[i]["hdg"]
+
+        # Group co-directional split carriageways and the best ~180 deg opposing arm.
+        best_opp = None
+        best_opp_err = opp_tol
+        for j in range(i + 1, n):
+            if j in out:
+                continue
+            diff = abs(_ang_diff(sides[j]["hdg"], hdg_i))
+            if diff <= same_tol:
+                out[j] = ph
+            else:
+                opp_err = abs(diff - math.pi)
+                if opp_err <= best_opp_err:
+                    best_opp_err = opp_err
+                    best_opp = j
+        if best_opp is not None:
+            out[best_opp] = ph
+            hdg_opp = sides[best_opp]["hdg"]
+            for k in range(i + 1, n):
+                if k not in out and abs(_ang_diff(sides[k]["hdg"], hdg_opp)) <= same_tol:
+                    out[k] = ph
+
     return out
 
 
@@ -1153,6 +1189,18 @@ def selftest() -> int:
                      f"got {len(bj2.get('9', []))} side(s), phases {ph}")
     if len(r2.findall("controller")) != 2:
         fails.append(f"expected 2 controllers, got {len(r2.findall('controller'))}")
+
+    # Skewed 3-arm junction (like Small City 10057: opposing corridor at 59 deg /
+    # -121 deg plus a skewed T-stem at 98.6 deg, 39.6 deg off the corridor):
+    # the T-stem must receive its own phase rather than merging all 3 arms into
+    # one single-controller permanent-green phase.
+    ph_skew = phase_of([
+        {"hdg": math.radians(59.0)},
+        {"hdg": math.radians(98.6)},
+        {"hdg": math.radians(-121.0)},
+    ])
+    if len(set(ph_skew.values())) != 2 or ph_skew[0] != ph_skew[2] or ph_skew[1] == ph_skew[0]:
+        fails.append(f"skewed 3-arm T-junction should split into 2 phases with opposing arms paired, got {ph_skew}")
 
     # Three parallel lanes of one approach, with lights near either end of it.
     # The middle lane is within reach of both; it must answer to ONE of them.

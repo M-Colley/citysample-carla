@@ -27,11 +27,13 @@
 #include "MassCommonFragments.h"
 #include "MassEntityManager.h"
 #include "MassExecutionContext.h"
+#include "MassCrowdSubsystem.h"
 #include "MassTraffic.h"
 #include "MassTrafficFragments.h"
 #include "MassTrafficSettings.h"
 #include "MassTrafficSubsystem.h"
 #include "MassTrafficUpdateIntersectionsProcessor.h"
+#include "ZoneGraphQuery.h"
 #include "ZoneGraphSubsystem.h"
 #include "ZoneGraphTypes.h"
 
@@ -129,10 +131,12 @@ namespace
     return false;
   }
 
-  bool GetZoneLaneStartAndDir(const FZoneGraphStorage &Storage,
-                              int32 LaneIndex,
-                              FVector &OutStart,
-                              FVector &OutDir2D)
+  bool GetZoneLaneStartEndAndDirs(const FZoneGraphStorage &Storage,
+                                  int32 LaneIndex,
+                                  FVector &OutStart,
+                                  FVector &OutStartDir2D,
+                                  FVector &OutEnd,
+                                  FVector &OutEndDir2D)
   {
     if (!Storage.Lanes.IsValidIndex(LaneIndex))
     {
@@ -141,27 +145,57 @@ namespace
     const FZoneLaneData &Lane = Storage.Lanes[LaneIndex];
     if (Lane.PointsEnd - Lane.PointsBegin < 2 ||
         !Storage.LanePoints.IsValidIndex(Lane.PointsBegin) ||
-        !Storage.LanePoints.IsValidIndex(Lane.PointsBegin + 1))
+        !Storage.LanePoints.IsValidIndex(Lane.PointsEnd - 1))
     {
       return false;
     }
     OutStart = Storage.LanePoints[Lane.PointsBegin];
-    FVector RawDir = Storage.LanePoints[Lane.PointsEnd - 1] - OutStart;
-    if (Lane.PointsEnd - Lane.PointsBegin >= 2)
+    OutEnd = Storage.LanePoints[Lane.PointsEnd - 1];
+
+    FVector RawStartDir = OutEnd - OutStart;
+    const FVector FirstSeg = Storage.LanePoints[Lane.PointsBegin + 1] - OutStart;
+    if (FirstSeg.SizeSquared2D() > 1.0)
     {
-      const FVector SegDir = Storage.LanePoints[Lane.PointsBegin + 1] - OutStart;
-      if (SegDir.SizeSquared2D() > 1.0)
-      {
-        RawDir = SegDir;
-      }
+      RawStartDir = FirstSeg;
     }
-    RawDir.Z = 0.0;
-    if (!RawDir.Normalize())
+    RawStartDir.Z = 0.0;
+    if (!RawStartDir.Normalize())
     {
       return false;
     }
-    OutDir2D = RawDir;
+    OutStartDir2D = RawStartDir;
+
+    FVector RawEndDir = OutEnd - OutStart;
+    const FVector LastSeg = OutEnd - Storage.LanePoints[Lane.PointsEnd - 2];
+    if (LastSeg.SizeSquared2D() > 1.0)
+    {
+      RawEndDir = LastSeg;
+    }
+    RawEndDir.Z = 0.0;
+    if (!RawEndDir.Normalize())
+    {
+      OutEndDir2D = OutStartDir2D;
+    }
+    else
+    {
+      OutEndDir2D = RawEndDir;
+    }
     return true;
+  }
+
+  double PointToSegmentDistSq2D(const FVector &P, const FVector &A, const FVector &B)
+  {
+    const double Dx = B.X - A.X;
+    const double Dy = B.Y - A.Y;
+    const double LenSq = Dx * Dx + Dy * Dy;
+    double T = 0.0;
+    if (LenSq > 1e-6)
+    {
+      T = FMath::Clamp(((P.X - A.X) * Dx + (P.Y - A.Y) * Dy) / LenSq, 0.0, 1.0);
+    }
+    const double Px = A.X + T * Dx - P.X;
+    const double Py = A.Y + T * Dy - P.Y;
+    return Px * Px + Py * Py;
   }
 
   ETrafficLightState MassFlagsToCarlaState(EMassTrafficLightStateFlags Flags,
@@ -227,23 +261,6 @@ namespace
     return bAllOpenAboutToClose ? ETrafficLightState::Yellow : ETrafficLightState::Green;
   }
 
-  EMassTrafficLightStateFlags CarlaStateToMassFlags(
-      ETrafficLightState CarlaState,
-      EMassTrafficLightStateFlags ExistingPedestrianBits)
-  {
-    const EMassTrafficLightStateFlags PedMask =
-        ExistingPedestrianBits & EMassTrafficLightStateFlags::PedestrianGo;
-    switch (CarlaState)
-    {
-      case ETrafficLightState::Green:
-        return EMassTrafficLightStateFlags::VehicleGo;
-      case ETrafficLightState::Yellow:
-        return EMassTrafficLightStateFlags::VehiclePrepareToStop;
-      case ETrafficLightState::Red:
-      default:
-        return PedMask;
-    }
-  }
   void RepairRetimedIntersectionPeriods(FMassTrafficIntersectionFragment &Frag)
   {
     const int32 NumPeriods = Frag.Periods.Num();
@@ -365,14 +382,41 @@ void UCarlaTrafficLightActuationProcessor::Execute(FMassEntityManager &EntityMan
     {
         return;
     }
-    if (CVarCarlaSyncTrafficLights.GetValueOnGameThread() != 1 ||
-        CVarCarlaActuateSignalisedIntersections.GetValueOnGameThread() == 0)
+    const int32 SyncMode = CVarCarlaSyncTrafficLights.GetValueOnGameThread();
+    if (SyncMode <= 0)
+    {
+        return;
+    }
+    if (SyncMode == 1 && CVarCarlaActuateSignalisedIntersections.GetValueOnGameThread() == 0)
     {
         return;
     }
     UMassTrafficSubsystem *MassTrafficSub = World->GetSubsystem<UMassTrafficSubsystem>();
     if (MassTrafficSub == nullptr || !MassTrafficSub->HasTrafficVehicleAgents())
     {
+        return;
+    }
+
+    if (SyncMode == 2)
+    {
+        // CARLA -> Mass mode: hold PeriodTimeRemaining far above zero before
+        // UMassTrafficUpdateIntersectionsProcessor runs so Epic's internal period
+        // state machine never advances periods or flips vehicle/crosswalk lanes
+        // behind CARLA's signal controllers.
+        IntersectionQuery.ForEachEntityChunk(Context,
+            [](FMassExecutionContext &ChunkCtx)
+            {
+                const TArrayView<FMassTrafficIntersectionFragment> Frags =
+                    ChunkCtx.GetMutableFragmentView<FMassTrafficIntersectionFragment>();
+                for (int32 i = 0; i < ChunkCtx.GetNumEntities(); ++i)
+                {
+                    FMassTrafficIntersectionFragment &Frag = Frags[i];
+                    if (Frag.bHasTrafficLights && !Frag.Periods.IsEmpty())
+                    {
+                        Frag.PeriodTimeRemaining = 3600.0f;
+                    }
+                }
+            });
         return;
     }
 
@@ -501,6 +545,7 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
     if (BoundWorld.Get() != World)
     {
         Bindings.Reset();
+        BoundIntersections.Reset();
         ManagedGroups.Reset();
         ResizedTriggerBoxes.Reset();
         BoundWorld = World;
@@ -570,11 +615,14 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
         FZoneGraphTrafficLaneData *LanePtr = nullptr;
         FVector StartPos = FVector::ZeroVector;
         FVector Dir2D = FVector::ForwardVector;
+        FVector EndPos = FVector::ZeroVector;
+        FVector EndDir2D = FVector::ForwardVector;
     };
 
     struct FMassIntersectionCandidate
     {
         FMassEntityHandle Entity;
+        FZoneGraphDataHandle DataHandle;
         FVector Center = FVector::ZeroVector;
         TArray<FMassLaneSample> Lanes;
     };
@@ -606,6 +654,7 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
 
                 FMassIntersectionCandidate Cand;
                 Cand.Entity = ChunkCtx.GetEntity(i);
+                Cand.DataHandle = Frag.ZoneGraphDataHandle;
                 Cand.Center = Transforms[i].GetTransform().GetLocation();
 
                 TSet<FZoneGraphTrafficLaneData *> SeenLanes;
@@ -617,11 +666,12 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
                         {
                             continue;
                         }
-                        FVector StartPos, Dir2D;
-                        if (GetZoneLaneStartAndDir(*Storage, LaneData->LaneHandle.Index, StartPos, Dir2D))
+                        FVector StartPos, Dir2D, EndPos, EndDir2D;
+                        if (GetZoneLaneStartEndAndDirs(*Storage, LaneData->LaneHandle.Index,
+                                                       StartPos, Dir2D, EndPos, EndDir2D))
                         {
                             SeenLanes.Add(LaneData);
-                            Cand.Lanes.Add(FMassLaneSample{LaneData, StartPos, Dir2D});
+                            Cand.Lanes.Add(FMassLaneSample{LaneData, StartPos, Dir2D, EndPos, EndDir2D});
                         }
                     }
                 }
@@ -633,11 +683,26 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
         });
 
     Bindings.Reset();
+    BoundIntersections.Reset();
     ManagedGroups.Reset();
 
     int32 DirectLightMatches = 0;
     int32 LaneStateMatches = 0;
     int32 UnmatchedCarlaLights = 0;
+
+    struct FPendingCarlaLightMatch
+    {
+        ATrafficLightBase *CarlaLight = nullptr;
+        UTrafficLightComponent *Comp = nullptr;
+        int32 IntersectionIdx = INDEX_NONE;
+        int32 DirectPoleFallbackLightIdx = INDEX_NONE;
+        TArray<FApproachBoxSample> BoxSamples;
+        FVector MeanBoxPos = FVector::ZeroVector;
+        FVector MeanBoxDir2D = FVector::ForwardVector;
+    };
+
+    TArray<FPendingCarlaLightMatch> PendingMatches;
+    TMap<int32, TArray<int32>> MatchesByIntersection;
 
     for (TActorIterator<ATrafficLightBase> It(World); It; ++It)
     {
@@ -746,79 +811,213 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
             }
         }
 
-        if (BestIntersectionIdx == INDEX_NONE)
+        if (BestIntersectionIdx == INDEX_NONE ||
+            !EntityManager.IsEntityActive(Intersections[BestIntersectionIdx].Entity))
         {
             ++UnmatchedCarlaLights;
             continue;
         }
 
-        const FMassIntersectionCandidate &Matched = Intersections[BestIntersectionIdx];
+        const int32 MatchIdx = PendingMatches.Add(FPendingCarlaLightMatch{
+            CarlaLight, Comp, BestIntersectionIdx, DirectPoleFallbackLightIdx,
+            MoveTemp(BoxSamples), MeanBoxPos, MeanBoxDir2D});
+        MatchesByIntersection.FindOrAdd(BestIntersectionIdx).Add(MatchIdx);
+    }
+
+    // Partition each intersection's vehicle lanes strictly 1-to-1 across the CARLA
+    // lights bound to that intersection. At skewed (< 90 deg) junctions such as
+    // Small_City_LVL lights 63, 159, and 178, adjacent approach arms meet at
+    // 39-59 deg within 20 m; independent per-light box windows claimed both arms
+    // and let a red side-street signal overwrite the boulevard's green lanes.
+    for (const TPair<int32, TArray<int32>> &GroupPair : MatchesByIntersection)
+    {
+        const int32 IntersectionIdx = GroupPair.Key;
+        const TArray<int32> &MatchIndices = GroupPair.Value;
+        const FMassIntersectionCandidate &Matched = Intersections[IntersectionIdx];
         if (!EntityManager.IsEntityActive(Matched.Entity))
         {
-            ++UnmatchedCarlaLights;
             continue;
         }
         FMassTrafficIntersectionFragment &Frag =
             EntityManager.GetFragmentDataChecked<FMassTrafficIntersectionFragment>(Matched.Entity);
+        const int32 NumMassLights = Frag.TrafficLights.Num();
 
-        FSignalBinding Binding;
-        Binding.CarlaLight = CarlaLight;
-        Binding.CarlaComponent = Comp;
-        Binding.IntersectionEntity = Matched.Entity;
+        TArray<TSet<FZoneGraphTrafficLaneData *>> PartitionedSets;
+        PartitionedSets.SetNum(MatchIndices.Num());
 
-        // Collect all intersection lanes entering from this approach side.
-        TSet<FZoneGraphTrafficLaneData *> ApproachLaneSet;
         for (const FMassLaneSample &Lane : Matched.Lanes)
         {
-            if (FVector::DotProduct(MeanBoxDir2D, Lane.Dir2D) < 0.65)
+            int32 BestLocalIdx = INDEX_NONE;
+            double BestLaneCost = TNumericLimits<double>::Max();
+
+            for (int32 LocalIdx = 0; LocalIdx < MatchIndices.Num(); ++LocalIdx)
             {
-                continue;
-            }
-            bool bNearBox = false;
-            for (const FApproachBoxSample &Box : BoxSamples)
-            {
-                const FVector Delta = Lane.StartPos - Box.Pos;
-                const double ForwardCm = FVector::DotProduct(FVector(Delta.X, Delta.Y, 0.0), Box.Dir2D);
-                const double LateralCm = FMath::Abs(Box.Dir2D.X * Delta.Y - Box.Dir2D.Y * Delta.X);
-                if (ForwardCm >= -1000.0 && ForwardCm <= 7200.0 && LateralCm <= 3200.0)
+                const FPendingCarlaLightMatch &PM = PendingMatches[MatchIndices[LocalIdx]];
+                for (const FApproachBoxSample &Box : PM.BoxSamples)
                 {
-                    bNearBox = true;
-                    break;
+                    if (FMath::Abs(Lane.StartPos.Z - Box.Pos.Z) > 1500.0)
+                    {
+                        continue;
+                    }
+                    const double Dot = FVector::DotProduct(Box.Dir2D, Lane.Dir2D);
+                    if (Dot < 0.45)
+                    {
+                        continue;
+                    }
+                    const FVector Delta = Lane.StartPos - Box.Pos;
+                    const double ForwardCm = FVector::DotProduct(FVector(Delta.X, Delta.Y, 0.0), Box.Dir2D);
+                    const double LateralCm = FMath::Abs(Box.Dir2D.X * Delta.Y - Box.Dir2D.Y * Delta.X);
+                    if (ForwardCm < -1200.0 || ForwardCm > 7500.0 || LateralCm > 3500.0)
+                    {
+                        continue;
+                    }
+                    const double Cost =
+                        LateralCm + 0.35 * FMath::Abs(ForwardCm - 400.0) + (1.0 - Dot) * 2500.0;
+                    if (Cost < BestLaneCost)
+                    {
+                        BestLaneCost = Cost;
+                        BestLocalIdx = LocalIdx;
+                    }
                 }
             }
-            if (bNearBox)
+
+            if (BestLocalIdx != INDEX_NONE)
             {
-                ApproachLaneSet.Add(Lane.LanePtr);
-                Binding.ControlledLanes.Add(Lane.LanePtr);
+                PartitionedSets[BestLocalIdx].Add(Lane.LanePtr);
             }
         }
 
-        // Identify the FMassTrafficLight index governing these lanes.
-        const int32 NumMassLights = Frag.TrafficLights.Num();
-        if (NumMassLights > 0 && ApproachLaneSet.Num() > 0)
-        {
-            TArray<int32> ExclusiveHits;
-            TArray<int32> SharedHits;
-            ExclusiveHits.Init(0, NumMassLights);
-            SharedHits.Init(0, NumMassLights);
+        TArray<int32> ChosenMassLights;
+        ChosenMassLights.Init(INDEX_NONE, MatchIndices.Num());
+        TMap<int32, int32> MassLightClaimCount;
 
-            for (FMassTrafficPeriod &Period : Frag.Periods)
+        for (int32 LocalIdx = 0; LocalIdx < MatchIndices.Num(); ++LocalIdx)
+        {
+            const FPendingCarlaLightMatch &PM = PendingMatches[MatchIndices[LocalIdx]];
+            const TSet<FZoneGraphTrafficLaneData *> &ApproachLaneSet = PartitionedSets[LocalIdx];
+            int32 ChosenLight = INDEX_NONE;
+
+            if (NumMassLights > 0 && ApproachLaneSet.Num() > 0)
             {
-                bool bPeriodUsesApproach = false;
-                for (FZoneGraphTrafficLaneData *PLane : Period.VehicleLanes)
+                TArray<int32> ExclusiveHits;
+                TArray<int32> SharedHits;
+                ExclusiveHits.Init(0, NumMassLights);
+                SharedHits.Init(0, NumMassLights);
+
+                for (FMassTrafficPeriod &Period : Frag.Periods)
                 {
-                    if (ApproachLaneSet.Contains(PLane))
+                    int32 OverlapCount = 0;
+                    for (FZoneGraphTrafficLaneData *PLane : Period.VehicleLanes)
                     {
-                        bPeriodUsesApproach = true;
-                        break;
+                        if (ApproachLaneSet.Contains(PLane))
+                        {
+                            ++OverlapCount;
+                        }
+                    }
+                    if (OverlapCount <= 0)
+                    {
+                        continue;
+                    }
+
+                    TArray<int32> GoLightsInPeriod;
+                    for (int32 L = 0; L < NumMassLights; ++L)
+                    {
+                        if (const FMassTrafficLightControl *Ctrl =
+                                Period.GetTrafficLightControl(static_cast<int8>(L)))
+                        {
+                            if ((Ctrl->TrafficLightStateFlags & EMassTrafficLightStateFlags::VehicleGo) !=
+                                EMassTrafficLightStateFlags::None)
+                            {
+                                GoLightsInPeriod.Add(L);
+                            }
+                        }
+                    }
+                    if (GoLightsInPeriod.Num() == 1)
+                    {
+                        ExclusiveHits[GoLightsInPeriod[0]] += OverlapCount;
+                    }
+                    for (int32 L : GoLightsInPeriod)
+                    {
+                        SharedHits[L] += OverlapCount;
                     }
                 }
-                if (!bPeriodUsesApproach)
-                {
-                    continue;
-                }
 
-                TArray<int32> GoLightsInPeriod;
+                int32 BestExcl = 0;
+                for (int32 L = 0; L < NumMassLights; ++L)
+                {
+                    if (ExclusiveHits[L] > BestExcl)
+                    {
+                        BestExcl = ExclusiveHits[L];
+                        ChosenLight = L;
+                    }
+                }
+                if (ChosenLight == INDEX_NONE)
+                {
+                    int32 BestShared = 0;
+                    double BestDistSq = TNumericLimits<double>::Max();
+                    for (int32 L = 0; L < NumMassLights; ++L)
+                    {
+                        if (SharedHits[L] <= 0)
+                        {
+                            continue;
+                        }
+                        const double D2 = FVector::DistSquared2D(
+                            Frag.TrafficLights[L].Position, PM.MeanBoxPos);
+                        if (SharedHits[L] > BestShared ||
+                            (SharedHits[L] == BestShared && D2 < BestDistSq))
+                        {
+                            BestShared = SharedHits[L];
+                            BestDistSq = D2;
+                            ChosenLight = L;
+                        }
+                    }
+                }
+            }
+            else if (PM.DirectPoleFallbackLightIdx != INDEX_NONE &&
+                     Frag.TrafficLights.IsValidIndex(PM.DirectPoleFallbackLightIdx))
+            {
+                ChosenLight = PM.DirectPoleFallbackLightIdx;
+            }
+            else if (NumMassLights > 0)
+            {
+                const FVector PoleLoc = PM.CarlaLight->GetActorLocation();
+                double BestD2 = FMath::Square(6000.0);
+                for (int32 L = 0; L < NumMassLights; ++L)
+                {
+                    const double D2 = FVector::DistSquared2D(PoleLoc, Frag.TrafficLights[L].Position);
+                    if (D2 < BestD2)
+                    {
+                        BestD2 = D2;
+                        ChosenLight = L;
+                    }
+                }
+            }
+
+            ChosenMassLights[LocalIdx] = ChosenLight;
+            if (ChosenLight != INDEX_NONE)
+            {
+                MassLightClaimCount.FindOrAdd(ChosenLight)++;
+            }
+        }
+
+        // Collect any lanes still unassigned by geometry and assign them via Epic's
+        // exclusive single-light periods so sharp turn lanes on skewed sides are never orphaned.
+        TSet<FZoneGraphTrafficLaneData *> AllClaimedLanes;
+        for (const TSet<FZoneGraphTrafficLaneData *> &Set : PartitionedSets)
+        {
+            AllClaimedLanes.Append(Set);
+        }
+        for (int32 LocalIdx = 0; LocalIdx < MatchIndices.Num(); ++LocalIdx)
+        {
+            const int32 ChosenLight = ChosenMassLights[LocalIdx];
+            if (ChosenLight == INDEX_NONE || MassLightClaimCount.FindRef(ChosenLight) != 1)
+            {
+                continue;
+            }
+            for (FMassTrafficPeriod &Period : Frag.Periods)
+            {
+                int32 SoleGo = INDEX_NONE;
+                int32 GoCount = 0;
                 for (int32 L = 0; L < NumMassLights; ++L)
                 {
                     if (const FMassTrafficLightControl *Ctrl =
@@ -827,150 +1026,184 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
                         if ((Ctrl->TrafficLightStateFlags & EMassTrafficLightStateFlags::VehicleGo) !=
                             EMassTrafficLightStateFlags::None)
                         {
-                            GoLightsInPeriod.Add(L);
+                            SoleGo = L;
+                            ++GoCount;
                         }
                     }
                 }
-                if (GoLightsInPeriod.Num() == 1)
+                if (GoCount == 1 && SoleGo == ChosenLight)
                 {
-                    ++ExclusiveHits[GoLightsInPeriod[0]];
+                    for (FZoneGraphTrafficLaneData *PLane : Period.VehicleLanes)
+                    {
+                        if (PLane != nullptr && !AllClaimedLanes.Contains(PLane))
+                        {
+                            PartitionedSets[LocalIdx].Add(PLane);
+                            AllClaimedLanes.Add(PLane);
+                        }
+                    }
                 }
-                for (int32 L : GoLightsInPeriod)
-                {
-                    ++SharedHits[L];
-                }
+            }
+        }
+
+        bool bAnyBoundOnIntersection = false;
+        for (int32 LocalIdx = 0; LocalIdx < MatchIndices.Num(); ++LocalIdx)
+        {
+            const FPendingCarlaLightMatch &PM = PendingMatches[MatchIndices[LocalIdx]];
+            FSignalBinding Binding;
+            Binding.CarlaLight = PM.CarlaLight;
+            Binding.CarlaComponent = PM.Comp;
+            Binding.IntersectionEntity = Matched.Entity;
+            Binding.TrafficLightIndex = ChosenMassLights[LocalIdx];
+            Binding.ControlledLanes = PartitionedSets[LocalIdx].Array();
+
+            if (Binding.TrafficLightIndex != INDEX_NONE)
+            {
+                ++DirectLightMatches;
+            }
+            else if (Binding.ControlledLanes.Num() > 0)
+            {
+                ++LaneStateMatches;
+            }
+            else
+            {
+                ++UnmatchedCarlaLights;
+                continue;
             }
 
-            int32 ChosenLight = INDEX_NONE;
-            int32 BestExcl = 0;
-            for (int32 L = 0; L < NumMassLights; ++L)
+            bAnyBoundOnIntersection = true;
+
+            // Extend CARLA's 3.0 m trigger box upstream so 50-90 km/h arterial vehicles
+            // never slide out the front of the box before stopping.
+            for (UBoxComponent *Box : PM.Comp->GetEffectTriggerVolume())
             {
-                if (ExclusiveHits[L] > BestExcl)
+                if (!IsValid(Box))
                 {
-                    BestExcl = ExclusiveHits[L];
-                    ChosenLight = L;
+                    continue;
                 }
-            }
-            if (ChosenLight == INDEX_NONE)
-            {
-                int32 BestShared = 0;
-                double BestDistSq = TNumericLimits<double>::Max();
-                for (int32 L = 0; L < NumMassLights; ++L)
+                const FObjectKey BoxKey(Box);
+                if (ResizedTriggerBoxes.Contains(BoxKey))
                 {
-                    if (SharedHits[L] <= 0)
+                    continue;
+                }
+                ResizedTriggerBoxes.Add(BoxKey);
+
+                const FVector Extent = Box->GetUnscaledBoxExtent();
+                if (Extent.X >= 450.0)
+                {
+                    continue;
+                }
+                FVector Fwd = Box->GetForwardVector();
+                Fwd.Z = 0.0;
+                if (!Fwd.Normalize())
+                {
+                    continue;
+                }
+                const FVector OrigLoc = Box->GetComponentLocation();
+                double MaxUpstreamExtraCm = 550.0;
+                for (int32 OtherIdx = 0; OtherIdx < Intersections.Num(); ++OtherIdx)
+                {
+                    if (OtherIdx == IntersectionIdx)
                     {
                         continue;
                     }
-                    const double D2 = FVector::DistSquared2D(
-                        Frag.TrafficLights[L].Position, MeanBoxPos);
-                    if (SharedHits[L] > BestShared ||
-                        (SharedHits[L] == BestShared && D2 < BestDistSq))
+                    const FVector ToOther = Intersections[OtherIdx].Center - OrigLoc;
+                    if (FMath::Abs(ToOther.Z) > 1200.0)
                     {
-                        BestShared = SharedHits[L];
-                        BestDistSq = D2;
-                        ChosenLight = L;
+                        continue;
+                    }
+                    const double UpstreamCm = -FVector::DotProduct(FVector(ToOther.X, ToOther.Y, 0.0), Fwd);
+                    const double LatCm = FMath::Abs(Fwd.X * ToOther.Y - Fwd.Y * ToOther.X);
+                    if (UpstreamCm > 200.0 && UpstreamCm < 2200.0 && LatCm < 2000.0)
+                    {
+                        MaxUpstreamExtraCm = FMath::Min(MaxUpstreamExtraCm, FMath::Max(100.0, UpstreamCm - 1200.0));
                     }
                 }
+                const double DownstreamExtraCm = 250.0;
+                const double NewHalfX = Extent.X + 0.5 * (MaxUpstreamExtraCm + DownstreamExtraCm);
+                const double ShiftCm = 0.5 * (DownstreamExtraCm - MaxUpstreamExtraCm);
+                Box->SetBoxExtent(FVector(NewHalfX, Extent.Y, Extent.Z), true);
+                Box->SetWorldLocation(OrigLoc + Fwd * ShiftCm, false, nullptr, ETeleportType::TeleportPhysics);
             }
-            Binding.TrafficLightIndex = ChosenLight;
-        }
-        else if (DirectPoleFallbackLightIdx != INDEX_NONE &&
-                 Frag.TrafficLights.IsValidIndex(DirectPoleFallbackLightIdx))
-        {
-            Binding.TrafficLightIndex = DirectPoleFallbackLightIdx;
-        }
-        else if (NumMassLights > 0)
-        {
-            const FVector PoleLoc = CarlaLight->GetActorLocation();
-            double BestD2 = FMath::Square(6000.0);
-            for (int32 L = 0; L < NumMassLights; ++L)
+
+            if (ATrafficLightGroup *Group = PM.Comp->GetGroup())
             {
-                const double D2 = FVector::DistSquared2D(PoleLoc, Frag.TrafficLights[L].Position);
-                if (D2 < BestD2)
-                {
-                    BestD2 = D2;
-                    Binding.TrafficLightIndex = L;
-                }
+                ManagedGroups.Add(Group);
             }
+            Bindings.Add(MoveTemp(Binding));
         }
 
-        if (Binding.TrafficLightIndex != INDEX_NONE)
+        // Precompute crosswalk conflict records for Mode 2 (CARLA -> Mass) so
+        // MassCrowd crosswalks and PedestrianGo flags stay synchronised with CARLA.
+        if (bAnyBoundOnIntersection)
         {
-            ++DirectLightMatches;
-        }
-        else if (Binding.ControlledLanes.Num() > 0)
-        {
-            ++LaneStateMatches;
-        }
-        else
-        {
-            ++UnmatchedCarlaLights;
-            continue;
-        }
-
-        // CARLA's UTrafficLightComponent::InitializeSign hardcodes a 3.0 m trigger box
-        // (BoxExtent.X = 150 cm, ending 1.5 m upstream of s_signal) tuned for 30 km/h
-        // stock towns. On 50-90 km/h City Sample arterials, stopping distance exceeds
-        // 3.0 m, so a braking Traffic Manager vehicle slides past the front of the box,
-        // clears OnEndOverlapTriggerBox, and releases its brakes into the red light.
-        // Extend each trigger box once to [s_sig - 10.0 m, s_sig + 1.0 m] (550 cm half-X)
-        // unless another intersection sits immediately upstream.
-        for (UBoxComponent *Box : Comp->GetEffectTriggerVolume())
-        {
-            if (!IsValid(Box))
+            if (const FZoneGraphStorage *Storage = ZoneGraphSub->GetZoneGraphStorage(Matched.DataHandle))
             {
-                continue;
-            }
-            const FObjectKey BoxKey(Box);
-            if (ResizedTriggerBoxes.Contains(BoxKey))
-            {
-                continue;
-            }
-            ResizedTriggerBoxes.Add(BoxKey);
-
-            const FVector Extent = Box->GetUnscaledBoxExtent();
-            if (Extent.X >= 450.0)
-            {
-                continue;
-            }
-            FVector Fwd = Box->GetForwardVector();
-            Fwd.Z = 0.0;
-            if (!Fwd.Normalize())
-            {
-                continue;
-            }
-            const FVector OrigLoc = Box->GetComponentLocation();
-            double MaxUpstreamExtraCm = 550.0;
-            for (int32 OtherIdx = 0; OtherIdx < Intersections.Num(); ++OtherIdx)
-            {
-                if (OtherIdx == BestIntersectionIdx)
+                FBoundIntersectionInfo Info;
+                Info.Entity = Matched.Entity;
+                for (const FMassLaneSample &LS : Matched.Lanes)
                 {
-                    continue;
+                    Info.AllVehicleLanes.Add(LS.LanePtr);
                 }
-                const FVector ToOther = Intersections[OtherIdx].Center - OrigLoc;
-                if (FMath::Abs(ToOther.Z) > 1200.0)
-                {
-                    continue;
-                }
-                const double UpstreamCm = -FVector::DotProduct(FVector(ToOther.X, ToOther.Y, 0.0), Fwd);
-                const double LatCm = FMath::Abs(Fwd.X * ToOther.Y - Fwd.Y * ToOther.X);
-                if (UpstreamCm > 200.0 && UpstreamCm < 2200.0 && LatCm < 2000.0)
-                {
-                    MaxUpstreamExtraCm = FMath::Min(MaxUpstreamExtraCm, FMath::Max(100.0, UpstreamCm - 1200.0));
-                }
-            }
-            const double DownstreamExtraCm = 250.0;
-            const double NewHalfX = Extent.X + 0.5 * (MaxUpstreamExtraCm + DownstreamExtraCm);
-            const double ShiftCm = 0.5 * (DownstreamExtraCm - MaxUpstreamExtraCm);
-            Box->SetBoxExtent(FVector(NewHalfX, Extent.Y, Extent.Z), true);
-            Box->SetWorldLocation(OrigLoc + Fwd * ShiftCm, false, nullptr, ETeleportType::TeleportPhysics);
-        }
 
-        if (ATrafficLightGroup *Group = Comp->GetGroup())
-        {
-            ManagedGroups.Add(Group);
+                TSet<int32> UniqueCrosswalks;
+                for (const FMassTrafficPeriod &Period : Frag.Periods)
+                {
+                    for (int32 CWIdx : Period.CrosswalkLanes)
+                    {
+                        UniqueCrosswalks.Add(CWIdx);
+                    }
+                }
+
+                for (int32 CWIdx : UniqueCrosswalks)
+                {
+                    FVector CWStart, CWDir, CWEnd, CWEndDir;
+                    if (!GetZoneLaneStartEndAndDirs(*Storage, CWIdx, CWStart, CWDir, CWEnd, CWEndDir))
+                    {
+                        continue;
+                    }
+                    FCrosswalkRecord Rec;
+                    Rec.CrosswalkLaneIndex = CWIdx;
+
+                    TArray<FZoneGraphLinkedLane> Links;
+                    UE::ZoneGraph::Query::GetLinkedLanes(
+                        *Storage, CWIdx, EZoneLaneLinkType::Incoming,
+                        EZoneLaneLinkFlags::All, EZoneLaneLinkFlags::None, Links);
+                    for (const FZoneGraphLinkedLane &Link : Links)
+                    {
+                        if (Link.DestLane.IsValid())
+                        {
+                            Rec.WaitingLaneIndices.AddUnique(Link.DestLane.Index);
+                        }
+                    }
+
+                    for (const FMassLaneSample &VL : Matched.Lanes)
+                    {
+                        if (FMath::Abs(VL.StartPos.Z - CWStart.Z) > 600.0)
+                        {
+                            continue;
+                        }
+                        // A green/yellow approach conflicts with its stop-line crosswalk
+                        // (near StartPos, perpendicular to CWDir) and, for through-movements,
+                        // with its far-side exit crosswalk (near EndPos).
+                        const bool bStartsAtCrosswalk =
+                            (PointToSegmentDistSq2D(VL.StartPos, CWStart, CWEnd) <= FMath::Square(700.0)) &&
+                            (FMath::Abs(FVector::DotProduct(VL.Dir2D, CWDir)) < 0.78);
+                        const bool bThroughExitsAtCrosswalk =
+                            (FVector::DotProduct(VL.Dir2D, VL.EndDir2D) > 0.60) &&
+                            (PointToSegmentDistSq2D(VL.EndPos, CWStart, CWEnd) <= FMath::Square(700.0)) &&
+                            (FMath::Abs(FVector::DotProduct(VL.EndDir2D, CWDir)) < 0.78);
+                        if (bStartsAtCrosswalk || bThroughExitsAtCrosswalk)
+                        {
+                            Rec.ConflictingVehicleLanes.AddUnique(VL.LanePtr);
+                        }
+                    }
+
+                    Info.Crosswalks.Add(MoveTemp(Rec));
+                }
+
+                BoundIntersections.Add(MoveTemp(Info));
+            }
         }
-        Bindings.Add(MoveTemp(Binding));
     }
 
     BoundCarlaLightCount = LiveCarlaLights;
@@ -1106,6 +1339,38 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
         // CARLA -> Mass mode (either explicit SyncTrafficLights == 2 or pure-CARLA fallback).
         SetManagedGroupsFrozen(false);
 
+        struct FLaneDesiredState
+        {
+            bool bGreen = false;
+            bool bYellow = false;
+        };
+
+        TMap<FZoneGraphTrafficLaneData *, FLaneDesiredState> DesiredLanes;
+        TMap<FMassEntityHandle, TPair<bool, bool>> IntersectionGreenYellow;
+
+        for (const FBoundIntersectionInfo &Info : BoundIntersections)
+        {
+            if (!EntityManager.IsEntityActive(Info.Entity))
+            {
+                continue;
+            }
+            IntersectionGreenYellow.Add(Info.Entity, TPair<bool, bool>(false, false));
+            for (FZoneGraphTrafficLaneData *VL : Info.AllVehicleLanes)
+            {
+                if (VL != nullptr)
+                {
+                    DesiredLanes.Add(VL, FLaneDesiredState{});
+                }
+            }
+            FMassTrafficIntersectionFragment &Frag =
+                EntityManager.GetFragmentDataChecked<FMassTrafficIntersectionFragment>(Info.Entity);
+            Frag.PeriodTimeRemaining = 3600.0f;
+            for (FMassTrafficLight &ML : Frag.TrafficLights)
+            {
+                ML.TrafficLightStateFlags = EMassTrafficLightStateFlags::None;
+            }
+        }
+
         for (const FSignalBinding &B : Bindings)
         {
             const UTrafficLightComponent *Comp = B.CarlaComponent.Get();
@@ -1117,25 +1382,160 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
                 EntityManager.GetFragmentDataChecked<FMassTrafficIntersectionFragment>(B.IntersectionEntity);
 
             const ETrafficLightState CarlaState = Comp->GetLightState();
+            const bool bIsGreen = (CarlaState == ETrafficLightState::Green);
+            const bool bIsYellow = (CarlaState == ETrafficLightState::Yellow);
+
+            if (TPair<bool, bool> *GY = IntersectionGreenYellow.Find(B.IntersectionEntity))
+            {
+                GY->Key |= bIsGreen;
+                GY->Value |= bIsYellow;
+            }
+
             if (B.TrafficLightIndex != INDEX_NONE &&
                 Frag.TrafficLights.IsValidIndex(B.TrafficLightIndex))
             {
                 FMassTrafficLight &MassLight = Frag.TrafficLights[B.TrafficLightIndex];
-                MassLight.TrafficLightStateFlags = CarlaStateToMassFlags(
-                    CarlaState, MassLight.TrafficLightStateFlags);
+                if (bIsGreen)
+                {
+                    MassLight.TrafficLightStateFlags |= EMassTrafficLightStateFlags::VehicleGo;
+                    MassLight.TrafficLightStateFlags &= ~EMassTrafficLightStateFlags::VehiclePrepareToStop;
+                }
+                else if (bIsYellow &&
+                         (MassLight.TrafficLightStateFlags & EMassTrafficLightStateFlags::VehicleGo) ==
+                             EMassTrafficLightStateFlags::None)
+                {
+                    MassLight.TrafficLightStateFlags |= EMassTrafficLightStateFlags::VehiclePrepareToStop;
+                }
             }
 
-            if (bMassVehiclesActive)
+            for (FZoneGraphTrafficLaneData *Lane : B.ControlledLanes)
             {
-                const bool bOpen = (CarlaState == ETrafficLightState::Green ||
-                                    CarlaState == ETrafficLightState::Yellow);
-                const bool bClosing = (CarlaState == ETrafficLightState::Yellow);
-                for (FZoneGraphTrafficLaneData *Lane : B.ControlledLanes)
+                if (Lane != nullptr)
                 {
-                    if (Lane != nullptr && Lane->ConstData.bIsIntersectionLane)
+                    FLaneDesiredState &State = DesiredLanes.FindOrAdd(Lane);
+                    State.bGreen |= bIsGreen;
+                    State.bYellow |= bIsYellow;
+                }
+            }
+        }
+
+        if (bMassVehiclesActive)
+        {
+            for (const TPair<FZoneGraphTrafficLaneData *, FLaneDesiredState> &Pair : DesiredLanes)
+            {
+                FZoneGraphTrafficLaneData *Lane = Pair.Key;
+                if (Lane == nullptr || !Lane->ConstData.bIsIntersectionLane)
+                {
+                    continue;
+                }
+                const bool bOpen = (Pair.Value.bGreen || Pair.Value.bYellow);
+                const bool bClosing = (!Pair.Value.bGreen && Pair.Value.bYellow);
+                Lane->bIsOpen = bOpen;
+                Lane->bIsAboutToClose = bClosing;
+                Lane->FractionUntilClosed = Pair.Value.bGreen ? 1.0f : (bClosing ? 0.5f : 0.0f);
+
+                for (FZoneGraphTrafficLaneData *SplitLane : Lane->SplittingLanes)
+                {
+                    if (SplitLane != nullptr && SplitLane->ConstData.bIsIntersectionLane &&
+                        !DesiredLanes.Contains(SplitLane))
                     {
-                        Lane->bIsOpen = bOpen;
-                        Lane->bIsAboutToClose = bClosing;
+                        SplitLane->bIsOpen = bOpen;
+                        SplitLane->bIsAboutToClose = bClosing;
+                    }
+                }
+            }
+        }
+
+        UMassCrowdSubsystem *CrowdSub = World->GetSubsystem<UMassCrowdSubsystem>();
+        for (const FBoundIntersectionInfo &Info : BoundIntersections)
+        {
+            if (!EntityManager.IsEntityActive(Info.Entity))
+            {
+                continue;
+            }
+            FMassTrafficIntersectionFragment &Frag =
+                EntityManager.GetFragmentDataChecked<FMassTrafficIntersectionFragment>(Info.Entity);
+
+            const TPair<bool, bool> GY = IntersectionGreenYellow.FindRef(Info.Entity);
+            const bool bAnyGreen = GY.Key;
+            const bool bAnyYellow = GY.Value;
+
+            TSet<int32> OpenedCrosswalkIndices;
+            for (const FCrosswalkRecord &Rec : Info.Crosswalks)
+            {
+                bool bConflictingVehicleOpen = false;
+                for (FZoneGraphTrafficLaneData *ConflictLane : Rec.ConflictingVehicleLanes)
+                {
+                    if (const FLaneDesiredState *State = DesiredLanes.Find(ConflictLane))
+                    {
+                        if (State->bGreen || State->bYellow)
+                        {
+                            bConflictingVehicleOpen = true;
+                            break;
+                        }
+                    }
+                }
+
+                // Open crosswalks whose crossing approaches/through-exits are all red,
+                // closing during pure-yellow clearance intervals before phase transitions.
+                const bool bOpenCrosswalk = !bConflictingVehicleOpen && (bAnyGreen || !bAnyYellow);
+                if (bOpenCrosswalk)
+                {
+                    OpenedCrosswalkIndices.Add(Rec.CrosswalkLaneIndex);
+                }
+
+                if (CrowdSub != nullptr && CrowdSub->HasCrowdDataForZoneGraph(Frag.ZoneGraphDataHandle))
+                {
+                    const ECrowdLaneState CrowdState =
+                        bOpenCrosswalk ? ECrowdLaneState::Opened : ECrowdLaneState::Closed;
+                    const FZoneGraphLaneHandle CWHandle(Rec.CrosswalkLaneIndex, Frag.ZoneGraphDataHandle);
+                    if (CWHandle.IsValid())
+                    {
+                        CrowdSub->SetLaneState(CWHandle, CrowdState);
+                    }
+                    for (int32 WaitIdx : Rec.WaitingLaneIndices)
+                    {
+                        const FZoneGraphLaneHandle WaitHandle(WaitIdx, Frag.ZoneGraphDataHandle);
+                        if (WaitHandle.IsValid())
+                        {
+                            CrowdSub->SetLaneState(WaitHandle, CrowdState);
+                        }
+                    }
+                }
+            }
+
+            // Mirror open crosswalks onto Epic's visual PedestrianGo_* bits using the
+            // authored period-to-light mapping inside Frag.Periods.
+            if (OpenedCrosswalkIndices.Num() > 0)
+            {
+                const int32 NumMassLights = Frag.TrafficLights.Num();
+                for (FMassTrafficPeriod &Period : Frag.Periods)
+                {
+                    if (Period.CrosswalkLanes.IsEmpty())
+                    {
+                        continue;
+                    }
+                    bool bAllPeriodCrosswalksOpen = true;
+                    for (int32 CWIdx : Period.CrosswalkLanes)
+                    {
+                        if (!OpenedCrosswalkIndices.Contains(CWIdx))
+                        {
+                            bAllPeriodCrosswalksOpen = false;
+                            break;
+                        }
+                    }
+                    if (!bAllPeriodCrosswalksOpen)
+                    {
+                        continue;
+                    }
+                    for (int32 L = 0; L < NumMassLights; ++L)
+                    {
+                        if (const FMassTrafficLightControl *Ctrl =
+                                Period.GetTrafficLightControl(static_cast<int8>(L)))
+                        {
+                            Frag.TrafficLights[L].TrafficLightStateFlags |=
+                                (Ctrl->TrafficLightStateFlags & EMassTrafficLightStateFlags::PedestrianGo);
+                        }
                     }
                 }
             }
