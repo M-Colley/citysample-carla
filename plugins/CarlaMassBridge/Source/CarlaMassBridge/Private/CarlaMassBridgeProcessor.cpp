@@ -10,7 +10,9 @@
 #include "MassExecutionContext.h"
 #include "MassEntityManager.h"
 #include "MassMovementFragments.h"
+#include "MassRepresentationFragments.h"
 #include "MassTrafficFragments.h"
+#include "MassTrafficVehicleSimulationTrait.h"
 #include "MassCrowdFragments.h"
 
 #include "Mass/EntityFragments.h"
@@ -57,7 +59,7 @@ namespace
 }
 
 UCarlaMassBridgeProcessor::UCarlaMassBridgeProcessor()
-    : VehicleQuery(*this), CrowdQuery(*this)
+    : VehicleQuery(*this), TrailerQuery(*this), CrowdQuery(*this)
 {
     ExecutionFlags = static_cast<int32>(EProcessorExecutionFlags::All);
     ProcessingPhase = EMassProcessingPhase::PostPhysics;
@@ -67,11 +69,29 @@ UCarlaMassBridgeProcessor::UCarlaMassBridgeProcessor()
 void UCarlaMassBridgeProcessor::ConfigureQueries(
     const TSharedRef<FMassEntityManager> &EntityManager)
 {
-    // Same shape MassTrafficVehicleVisualizationProcessor uses.
+    // Same shape MassTrafficVehicleVisualizationProcessor uses, plus optional
+    // representation and simulation dimension fragments for exact per-vehicle bounds.
     VehicleQuery.AddTagRequirement<FMassTrafficVehicleTag>(EMassFragmentPresence::All);
     VehicleQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly);
     VehicleQuery.AddRequirement<FMassVelocityFragment>(
         EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+    VehicleQuery.AddRequirement<FMassRepresentationFragment>(
+        EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+    VehicleQuery.AddRequirement<FAgentRadiusFragment>(
+        EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+    VehicleQuery.AddConstSharedRequirement<FMassTrafficVehicleSimulationParameters>(
+        EMassFragmentPresence::Optional);
+
+    TrailerQuery.AddTagRequirement<FMassTrafficVehicleTrailerTag>(EMassFragmentPresence::All);
+    TrailerQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly);
+    TrailerQuery.AddRequirement<FMassVelocityFragment>(
+        EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+    TrailerQuery.AddRequirement<FMassRepresentationFragment>(
+        EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+    TrailerQuery.AddRequirement<FAgentRadiusFragment>(
+        EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+    TrailerQuery.AddConstSharedRequirement<FMassTrafficVehicleSimulationParameters>(
+        EMassFragmentPresence::Optional);
 
     // Epic's pedestrians. Same shape, different tag: MassCrowd marks its
     // entities with FMassCrowdTag, and they carry the same transform and
@@ -79,6 +99,8 @@ void UCarlaMassBridgeProcessor::ConfigureQueries(
     CrowdQuery.AddTagRequirement<FMassCrowdTag>(EMassFragmentPresence::All);
     CrowdQuery.AddRequirement<FTransformFragment>(EMassFragmentAccess::ReadOnly);
     CrowdQuery.AddRequirement<FMassVelocityFragment>(
+        EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
+    CrowdQuery.AddRequirement<FAgentRadiusFragment>(
         EMassFragmentAccess::ReadOnly, EMassFragmentPresence::Optional);
 }
 
@@ -120,13 +142,6 @@ void UCarlaMassBridgeProcessor::Execute(FMassEntityManager &EntityManager,
 
     // Mirror the entities NEAREST the observer, not the first N the query
     // happens to yield.
-    //
-    // Chunk order is archetype order, which has nothing to do with geography,
-    // so a first-N cap scattered its proxies across the whole city: a camera
-    // could sit in dense traffic and see one bridged vehicle within 80 m while
-    // the budget was spent on entities kilometres away. Collecting candidates
-    // and taking the closest costs one pass and a partial sort over a few
-    // thousand entries, which is nothing next to the registry work it feeds.
     const FVector Origin = Bridge->GetObserverLocation();
 
     struct FCandidate
@@ -134,61 +149,140 @@ void UCarlaMassBridgeProcessor::Execute(FMassEntityManager &EntityManager,
         FMassEntityHandle Entity;
         FTransform Transform;
         FVector Velocity;
+        UCarlaMassBridgeSubsystem::FEntityShapeHint Shape;
         double DistSq;
     };
 
-    const auto Sweep = [&Bridge, &Origin](FMassEntityQuery &Query,
-                                          FMassExecutionContext &Ctx0,
-                                          int32 Budget,
-                                          UCarlaMassBridgeSubsystem::EProxyKind Kind)
+    const auto GatherVehicleChunk = [&Origin](FMassExecutionContext &Ctx,
+                                              bool bIsTrailer,
+                                              TArray<FCandidate> &OutCandidates)
     {
-        if (Budget <= 0)
+        const int32 Num = Ctx.GetNumEntities();
+        const TConstArrayView<FTransformFragment> Transforms =
+            Ctx.GetFragmentView<FTransformFragment>();
+        const TConstArrayView<FMassVelocityFragment> Velocities =
+            Ctx.GetFragmentView<FMassVelocityFragment>();
+        const TConstArrayView<FMassRepresentationFragment> Reps =
+            Ctx.GetFragmentView<FMassRepresentationFragment>();
+        const TConstArrayView<FAgentRadiusFragment> Radii =
+            Ctx.GetFragmentView<FAgentRadiusFragment>();
+        const FMassTrafficVehicleSimulationParameters *SimParams =
+            Ctx.GetConstSharedFragmentPtr<FMassTrafficVehicleSimulationParameters>();
+
+        const bool bHasVelocity = Velocities.Num() == Num;
+        const bool bHasRep = Reps.Num() == Num;
+        const bool bHasRadius = Radii.Num() == Num;
+
+        OutCandidates.Reserve(OutCandidates.Num() + Num);
+        for (int32 i = 0; i < Num; ++i)
         {
-            return 0;
+            const FTransform &T = Transforms[i].GetTransform();
+            UCarlaMassBridgeSubsystem::FEntityShapeHint Hint;
+            Hint.bIsTrailer = bIsTrailer;
+            if (bHasRep)
+            {
+                Hint.StaticMeshDescIndex = Reps[i].StaticMeshDescHandle.ToIndex();
+                Hint.HighResTemplateActorIndex = Reps[i].HighResTemplateActorIndex;
+                Hint.LowResTemplateActorIndex = Reps[i].LowResTemplateActorIndex;
+            }
+            if (SimParams != nullptr)
+            {
+                Hint.SimHalfLengthCm = SimParams->HalfLength;
+                Hint.SimHalfWidthCm = SimParams->HalfWidth;
+            }
+            if (bHasRadius)
+            {
+                Hint.AgentRadiusCm = Radii[i].Radius;
+            }
+            OutCandidates.Add(FCandidate{
+                Ctx.GetEntity(i),
+                T,
+                bHasVelocity ? Velocities[i].Value : FVector::ZeroVector,
+                Hint,
+                FVector::DistSquared(T.GetLocation(), Origin)});
         }
-        TArray<FCandidate> Candidates;
-        Query.ForEachEntityChunk(Ctx0,
-            [&Candidates, &Origin](FMassExecutionContext &Ctx)
+    };
+
+    if (MaxProxies > 0)
+    {
+        TArray<FCandidate> VehicleCandidates;
+        VehicleQuery.ForEachEntityChunk(Context,
+            [&GatherVehicleChunk, &VehicleCandidates](FMassExecutionContext &Ctx)
+            {
+                GatherVehicleChunk(Ctx, false, VehicleCandidates);
+            });
+        TrailerQuery.ForEachEntityChunk(Context,
+            [&GatherVehicleChunk, &VehicleCandidates](FMassExecutionContext &Ctx)
+            {
+                GatherVehicleChunk(Ctx, true, VehicleCandidates);
+            });
+
+        if (VehicleCandidates.Num() > MaxProxies)
+        {
+            VehicleCandidates.Sort([](const FCandidate &A, const FCandidate &B)
+                {
+                    return A.DistSq < B.DistSq;
+                });
+            VehicleCandidates.SetNum(MaxProxies, EAllowShrinking::No);
+        }
+        for (const FCandidate &C : VehicleCandidates)
+        {
+            Bridge->SyncEntity(
+                C.Entity, C.Transform, C.Velocity,
+                UCarlaMassBridgeSubsystem::EProxyKind::Vehicle, C.Shape);
+        }
+    }
+
+    const int32 WalkerBudget = FMath::Max(0, CVarCarlaMassBridgeMaxWalkers.GetValueOnGameThread());
+    if (WalkerBudget > 0)
+    {
+        TArray<FCandidate> CrowdCandidates;
+        CrowdQuery.ForEachEntityChunk(Context,
+            [&CrowdCandidates, &Origin](FMassExecutionContext &Ctx)
             {
                 const int32 Num = Ctx.GetNumEntities();
                 const TConstArrayView<FTransformFragment> Transforms =
                     Ctx.GetFragmentView<FTransformFragment>();
                 const TConstArrayView<FMassVelocityFragment> Velocities =
                     Ctx.GetFragmentView<FMassVelocityFragment>();
+                const TConstArrayView<FAgentRadiusFragment> Radii =
+                    Ctx.GetFragmentView<FAgentRadiusFragment>();
                 const bool bHasVelocity = Velocities.Num() == Num;
+                const bool bHasRadius = Radii.Num() == Num;
 
-                Candidates.Reserve(Candidates.Num() + Num);
+                CrowdCandidates.Reserve(CrowdCandidates.Num() + Num);
                 for (int32 i = 0; i < Num; ++i)
                 {
                     const FTransform &T = Transforms[i].GetTransform();
-                    Candidates.Add(FCandidate{
+                    UCarlaMassBridgeSubsystem::FEntityShapeHint Hint;
+                    if (bHasRadius)
+                    {
+                        Hint.AgentRadiusCm = Radii[i].Radius;
+                    }
+                    CrowdCandidates.Add(FCandidate{
                         Ctx.GetEntity(i),
                         T,
                         bHasVelocity ? Velocities[i].Value : FVector::ZeroVector,
+                        Hint,
                         FVector::DistSquared(T.GetLocation(), Origin)});
                 }
             });
 
-        if (Candidates.Num() > Budget)
+        if (CrowdCandidates.Num() > WalkerBudget)
         {
-            Candidates.Sort([](const FCandidate &A, const FCandidate &B)
+            CrowdCandidates.Sort([](const FCandidate &A, const FCandidate &B)
                 {
                     return A.DistSq < B.DistSq;
                 });
-            Candidates.SetNum(Budget, EAllowShrinking::No);
+            CrowdCandidates.SetNum(WalkerBudget, EAllowShrinking::No);
         }
-        for (const FCandidate &C : Candidates)
+        for (const FCandidate &C : CrowdCandidates)
         {
-            Bridge->SyncEntity(C.Entity, C.Transform, C.Velocity, Kind);
+            Bridge->SyncEntity(
+                C.Entity, C.Transform, C.Velocity,
+                UCarlaMassBridgeSubsystem::EProxyKind::Walker, C.Shape);
         }
-        return Candidates.Num();
-    };
-
-    Sweep(VehicleQuery, Context, MaxProxies,
-          UCarlaMassBridgeSubsystem::EProxyKind::Vehicle);
-    Sweep(CrowdQuery, Context,
-          FMath::Max(0, CVarCarlaMassBridgeMaxWalkers.GetValueOnGameThread()),
-          UCarlaMassBridgeSubsystem::EProxyKind::Walker);
+    }
 
     Bridge->EndFrame();
 }

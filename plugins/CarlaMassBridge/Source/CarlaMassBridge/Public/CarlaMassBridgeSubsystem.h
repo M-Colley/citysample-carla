@@ -90,10 +90,25 @@ public:
         Walker,
     };
 
+    /// Per-entity representation and simulation dimension hints read from Mass ECS
+    /// so each mirrored vehicle/trailer reports its actual 3D mesh bounding box
+    /// and semantic class (`Car` / `Truck` / `Bus`) instead of a single generic sedan box.
+    struct FEntityShapeHint
+    {
+        int32 StaticMeshDescIndex = INDEX_NONE;
+        int16 HighResTemplateActorIndex = INDEX_NONE;
+        int16 LowResTemplateActorIndex = INDEX_NONE;
+        float SimHalfLengthCm = 0.0f;
+        float SimHalfWidthCm = 0.0f;
+        float AgentRadiusCm = 0.0f;
+        bool bIsTrailer = false;
+    };
+
     /// Register (or refresh) the proxy for one Mass entity.
     void SyncEntity(FMassEntityHandle Entity, const FTransform &Transform,
                     const FVector &Velocity,
-                    EProxyKind Kind = EProxyKind::Vehicle);
+                    EProxyKind Kind = EProxyKind::Vehicle,
+                    const FEntityShapeHint &Shape = FEntityShapeHint{});
 
     /// Deregister proxies whose entity was not seen this frame.
     void EndFrame();
@@ -107,7 +122,17 @@ public:
     int32 NumExportedObstacles() const { return CarlaActorToObstacleEntity.Num(); }
 
 private:
+    struct FCachedMeshShape
+    {
+        FVector LocalOrigin = FVector::ZeroVector;
+        FVector Extent = FVector(240.0f, 100.0f, 80.0f);
+        uint8 SemanticLabel = 0;
+        FString TypeSuffix;
+        bool bValid = false;
+    };
+
     UCarlaEpisode *GetEpisode() const;
+    FCachedMeshShape ResolveEntityShape(EProxyKind Kind, const FEntityShapeHint &Shape);
     void SyncCarlaObstaclesToMass();
     void RemoveAllObstacleEntities();
     void ApplyMassPopulationToggles();
@@ -115,6 +140,9 @@ private:
 
     /// Mass entity -> CARLA actor id.
     TMap<FMassEntityHandle, uint32> EntityToActorId;
+
+    /// Cached bounds and semantic tags per UMassRepresentationSubsystem StaticMeshDescIndex.
+    TMap<int32, FCachedMeshShape> StaticMeshDescShapeCache;
 
     /// Live CARLA actor id -> Mass obstacle entity (`FMassTrafficObstacleTag`).
     TMap<uint32, FMassEntityHandle> CarlaActorToObstacleEntity;
