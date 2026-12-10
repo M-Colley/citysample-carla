@@ -44,11 +44,17 @@ standard UE `AActor`s:
 - **Read-only control**: Proxies live in CARLA's dormant ID range
   (`>= 0x80000000`). Calling `apply_control()` or `set_autopilot()` on a `.mass.`
   actor does not steer Epic's Mass entity.
-- **Two-way obstacle yielding & pure-CARLA traffic mode**:
-  - By default (`carla.MassBridge.ExportCarlaObstacles 1`), live CARLA vehicles
-    and walkers are published into Mass as `FMassTrafficObstacleTag` entities so
-    ambient MassTraffic vehicles brake to `0 km/h` behind CARLA actors, while
-    CARLA's Traffic Manager yields to nearby `.mass.` proxies ([carla#10366](https://github.com/carla-simulator/carla/issues/10366) / [PR #10369](https://github.com/carla-simulator/carla/pull/10369)).
+- **Two-way yielding & pure-CARLA traffic mode**:
+  - CARLA's Traffic Manager yields to nearby `.mass.` proxies ([carla#10366](https://github.com/carla-simulator/carla/issues/10366) / [PR #10369](https://github.com/carla-simulator/carla/pull/10369)).
+  - `carla.MassBridge.RightOfWay 1` (default) makes ambient MassTraffic vehicles
+    yield along their own ZoneGraph lane path. They follow CARLA vehicles ahead
+    in that path, stop `1.5 m` behind standing ones, and yield to CARLA
+    vehicles, CARLA walkers and `MassCrowd` pedestrians predicted to cross it.
+    A CARLA car in the next lane is outside the path, so Mass cars pass it.
+  - `carla.MassBridge.ExportCarlaObstacles 1` restores the `v1.4.0` default,
+    which publishes CARLA actors into Mass as `FMassTrafficObstacleTag`
+    entities. MassTraffic tests those as circles along a straight forward ray,
+    so Mass cars stopped beside CARLA cars in other lanes.
   - Use `MassTraffic.NumTrafficVehiclesScale` (e.g. `0.2`) and `carla.MassBridge.CrowdDensityScale` (e.g. `0.05`) in `-ExecCmds` to scale Epic's ambient vehicles and pedestrians independently from the command line, or pass `-StartupCVars "ai.mass.scalability.SpawnDensityMultiplier=0.05"` to `Run-CarlaCity.ps1` (`AMassSpawner::BeginPlay` reads `ai.mass.scalability.SpawnDensityMultiplier` once before `-ExecCmds` runs on Frame 1, so `Run-CarlaCity.ps1` injects it during `PreInit` via `-ini:Engine:[ConsoleVariables]`). Pass `-ExecCmds "carla.MassBridge.DisableMassTraffic 1"` and/or `"carla.MassBridge.DisableMassCrowd 1"` to despawn Epic's ambient populations completely while keeping intersection traffic-light visuals active.
 
 ### 1.3 Speed-limit and yield signs vs. City Sample visual street props
@@ -74,6 +80,64 @@ lane changes.
   junction connecting roads intentionally remain 1-lane `<road>` elements so
   adjacent road meshes never overlap (`--single-lane-roads` restores legacy
   1-lane-per-road export across the entire map if desired).
+
+### 1.5 Junction right of way under `SyncTrafficLights 2`
+Epic's signal plans never give two conflicting movements green at once, so
+MassTraffic has no yielding rules. CARLA's plan runs permissive left turns and
+turns across open crosswalks. `carla.MassBridge.RightOfWay 1` adds those rules
+to MassTraffic vehicles within `RightOfWayRadius` (`250 m`) of a CARLA actor or
+the spectator. `tools/carla_junction_safety.py --scenario all` measures what
+remains (`4 x 150 s` on `Small_City_LVL`, `v1.4.0` -> `v1.5.0`):
+- **CARLA cars**: no Mass car closed the gap to a CARLA car (`2 -> 0`).
+  Traffic Manager cars closed `6` of the `8` contacts left in the `oncoming`
+  scenario: in `4` a Traffic Manager car rolled backwards at `0.3-1.2 m/s`
+  while steering into a standing Mass car, and in `2` it drove into a standing
+  or braking Mass car. Of the remaining `2`, one pair already touched when
+  recording began, and in the other a Traffic Manager car turned into a Mass
+  car beside it.
+- **Pedestrians**: Mass vehicle-pedestrian contacts `46 -> 0`; green onsets
+  with a pedestrian still in the vehicle path `10/60 -> 0/58`.
+- **Mass vehicles**: Mass-Mass contacts `24 -> 1`.
+- **Crosswalks starved by default CARLA timing**: a crosswalk opens only while
+  its crossing approaches stay red for `length /
+  carla.MassBridge.CrosswalkWalkSpeed + carla.MassBridge.CrosswalkClearanceMargin`
+  (`1.2 m/s`, `1 s`). With CARLA's default light times, `458` and `464` of the
+  `694` bound crosswalk lanes on `Small_City_LVL` logged a shorter red window in
+  two runs. `378` of them (`22.8-33.6 m`) get `17.0 s` of red and need at least
+  `20.0 s`; most others saw `2.0 s` between two conflicting greens. The server
+  log lists each such crosswalk once. Lengthen the CARLA light times, or set
+  `carla.MassBridge.CrosswalkWalkSpeed 0` for the `v1.4.0` rule, which opens a
+  crosswalk whenever its approaches are red.
+- **Mass stop positions past the CARLA stop line**: Mass lanes end up to `4 m`
+  past the OpenDRIVE stop line, so a Mass car waiting at red can stand where
+  turning CARLA cars drive. A Traffic Manager car accelerated into one at
+  `10 m/s` in the `oncoming` scenario.
+- **No lane change around a standing CARLA car**: a Mass car stops `1.5 m`
+  behind a CARLA car standing in its lane and waits until it moves.
+  `TrafficSafety` cancels and postpones Mass lane changes within `15 m` along
+  and `5.2 m` across of a CARLA vehicle, so the queue stays in that lane.
+- **Coverage**: Mass vehicles farther than `RightOfWayRadius` from every CARLA
+  actor and the spectator keep Epic's behaviour. Under `SyncTrafficLights 1`
+  Epic's own plan avoids the conflicts.
+
+### 1.6 Mass traffic stops under `SyncTrafficLights 1`
+With the default `SyncTrafficLights 1`, MassTraffic around the spectator stops
+within about 4 minutes of startup on `Small_City_LVL`. Measured with the
+spectator at its start position and no CARLA vehicle spawned, the Mass vehicles
+among the 150 mirrored ones that moved in 10 s fell from `25/134` at `104 s` of
+simulation to `1/147` at `244 s`, and with `carla.MassBridge.RightOfWay 0` from
+`40/137` at `103 s` to `0/150` at `243 s`.
+- **Where they stop**: once traffic had stopped, `51` of the `63` vehicles
+  leading a queue faced a red CARLA light `4-6 m` ahead. A district `760 m`
+  away had also stopped (`0/148` moved).
+- **Cause**: not identified. `v1.5.0` does not change the Mode 1 light code,
+  and `v1.4.0` was not measured.
+- **Workaround**: `carla.MassBridge.SyncTrafficLights 2` drives the Mass lights
+  from CARLA. In the `4 x 150 s` junction measurement, which ran back to back
+  from `70 s` to `758 s` of simulation, Mass vehicles passed the measured
+  junction `34-50` times in each scenario. Tools that need moving Mass traffic under
+  `SyncTrafficLights 1`, such as `carla_mass_bridge.py --test-yielding`, must
+  run within the first `2 min`.
 
 ---
 
@@ -114,7 +178,8 @@ If you modify the C++ plugins or Python converters, keep these invariants in min
 | `SyncTrafficLights 2` skewed-junction lane clobbering & independent `MassCrowd` crosswalk timers ([#4](https://github.com/M-Colley/citysample-carla/issues/4)) | `UCarlaTrafficLightSyncProcessor` partitions intersection lanes 1-to-1 across CARLA signals, holds `PeriodTimeRemaining` in Mode 2, and gates `UMassCrowdSubsystem` crosswalks from conflicting CARLA phases; `add_signals_to_xodr.py` splits skewed 3-arm controllers into distinct phases | `UCarlaTrafficLightSyncProcessor` |
 | CARLA Traffic Manager cars drove through visible STOP signs (`JUNCTION_LOOK_AHEAD = 5 m`, `3 m` stop boxes, and `FastGeo` `SM_StopSign_A` props) ([#5](https://github.com/M-Colley/citysample-carla/issues/5)) | `UCarlaStopSignSubsystem` (`EnforceStopSigns=1`) extends stop trigger boxes `11 m` upstream, binds streamed `SM_StopSign_A` props, and holds approaching CARLA cars on `Red` until stopped (`0.00 m/s` measured) before releasing to `Green` | `UCarlaStopSignSubsystem` |
 | Uniform `4.8 x 2.0 x 1.6 m` bounding box across all mirrored Mass vehicles, missing parked cars in CARLA API, and silent `sensor.other.collision` on `MassCrowd` pedestrians ([#6](https://github.com/M-Colley/citysample-carla/issues/6), [#8](https://github.com/M-Colley/citysample-carla/issues/8), [#9](https://github.com/M-Colley/citysample-carla/issues/9)) | Per-mesh 3D bounds + trailer mirroring in `UCarlaMassBridgeSubsystem`, citywide `FMassTrafficParkedVehicleTag` publishing + `streaming_anchor` World Partition pins in `UCarlaParkedVehiclesAndStreamingSubsystem`, and swept OBB-vs-capsule `OnActorHit` events in `UCarlaMassPedestrianCollisionSubsystem` | `carla_mass_bridge.py` |
-| Spawn-zone rear-ends and unsignalised cross-traffic collisions with `MassTraffic` ([#7](https://github.com/M-Colley/citysample-carla/issues/7)) | `UCarlaMassTrafficSafetySubsystem` recycles overlapping or unstoppably close Mass vehicles on CARLA spawn, clamps swept 2.0 s cross-traffic speeds, cancels cut-in lane changes, and recycles stalled intersection cars | `UCarlaMassTrafficSafetySubsystem` |
+| Spawn-zone rear-ends and unsignalised cross-traffic collisions with `MassTraffic` ([#7](https://github.com/M-Colley/citysample-carla/issues/7)) | `UCarlaMassTrafficSafetySubsystem` recycles overlapping or unstoppably close Mass vehicles on CARLA spawn, cancels cut-in lane changes, and recycles stalled intersection cars. Since `v1.5.0`, `RightOfWay` makes Mass vehicles yield to crossing CARLA traffic along their lane path (`v1.4.0` clamped swept 2.0 s cross-traffic speeds) | `UCarlaMassTrafficSafetySubsystem` |
+| Under `SyncTrafficLights 2`, Mass cars turned into pedestrians on open crosswalks, crosswalks opened with too little red left, Mass left turners did not wait for oncoming traffic, and Mass cars stopped beside CARLA cars in other lanes ([#16](https://github.com/M-Colley/citysample-carla/issues/16), [#17](https://github.com/M-Colley/citysample-carla/issues/17), [#18](https://github.com/M-Colley/citysample-carla/issues/18)) | `CarlaMassRightOfWay` lane-path yielding (`RightOfWay=1`), the crosswalk red-window check (`CrosswalkWalkSpeed`, `CrosswalkClearanceMargin`), and `ExportCarlaObstacles=0`: across `4 x 150 s`, Mass-pedestrian contacts **`46 -> 0`**, Mass-CARLA contacts closed by the Mass car **`2 -> 0`**, Mass-Mass contacts **`24 -> 1`** | `tools/carla_junction_safety.py` |
 | `AMassVisualizer` ISM vehicles/pedestrians untagged, dormant `.mass.` proxies accepted `destroy()`, and `CarlaFastGeoTagger` re-swept unregistered containers | `UCarlaMassBridgeSubsystem` tags `AMassVisualizer` ISM components every `0.5 s`; `ActorDispatcher` and `CarlaRecorder` guard `>= DORMANT_ID_BASE`; `CarlaFastGeoTagger` filters `Container->IsRegistered()` | `tools/segmentation_census.py` |
 | `get_required_files` ignored `Saved/Nav/`, `GetRandomLocation` failed without sidewalk polys, and `RoadParser` dropped `<link>` `elementType` ([carla#9869](https://github.com/carla-simulator/carla/issues/9869), [#9870](https://github.com/carla-simulator/carla/issues/9870), [#9871](https://github.com/carla-simulator/carla/issues/9871)) | All three fixed in `patches/carla-1.0-citysample.patch` (`CarlaServer.cpp`, `Navigation.cpp`, `RoadParser.cpp`, `MapBuilder.cpp`) | `tools/carla_walkers.py` |
 | Ray-cast sensors (LiDAR, radar, `cast_ray`) returned 0 hits or ego self-hits | Named collision channels 8–10 (`SensorObject`, `SensorTrace`, `OverlapChannel`) & `GetOwner()` ignore ([carla#10365](https://github.com/carla-simulator/carla/issues/10365), [PR #10371](https://github.com/carla-simulator/carla/pull/10371)) | `tools/verify_sensors.py` |
@@ -124,6 +189,6 @@ If you modify the C++ plugins or Python converters, keep these invariants in min
 | No traffic lights, stop signs, yield signs, or speed limits (fixed `30 km/h`) | Harvested `.uasset` lights (`355` / `2,176`) + curbside stop (`193` / `2,109`), yield (`2` / `7`), and US MUTCD speed-limit signs (`197` / `1,357`, `30–90 km/h`, `0` poles in lanes) | `tools/carla_traffic_lights.py` |
 | One-lane-per-road OpenDRIVE (`get_left_lane()` / `get_right_lane()` returned `None`, no lane changes) | Co-parallel same-direction lanes grouped into `236` / `1,312` multi-lane `<road>`s (`23,536` / `158,358` lane-change waypoints, `0` junction dead ends, live TM mid-block lane changes) | `tools/zonegraph_to_roadnetwork.py` |
 | `map.get_crosswalks()` shifted by `1.75 m` (`<laneOffset>`) | `Map::GetAllCrosswalkZones()` evaluates `GetDirectedPointInNoLaneOffset` + `ApplyLateralOffset(-t)`: **`0.0000 m` median error** across `1,096` / `8,310` crosswalks ([carla#10367](https://github.com/carla-simulator/carla/issues/10367), [PR #10368](https://github.com/carla-simulator/carla/pull/10368)) | `tools/roadnetwork_to_xodr.py` |
-| Asymmetric Mass / CARLA yielding & editor-only Mass traffic disable | `ExportCarlaObstacles=1` publishes CARLA actors as `FMassTrafficObstacleTag` entities (Mass brakes `50.2 -> 0.0 km/h` behind `hero`) + `DisableMassTraffic` / `DisableMassCrowd` CVars + `ALSM.cpp` fix ([carla#10366](https://github.com/carla-simulator/carla/issues/10366), [PR #10369](https://github.com/carla-simulator/carla/pull/10369)) | `tools/carla_mass_bridge.py --test-yielding` |
+| Asymmetric Mass / CARLA yielding & editor-only Mass traffic disable | `RightOfWay=1` makes Mass vehicles follow and stop behind CARLA vehicles in their lane path (Mass brakes `19.2 -> 0.0 km/h` behind a parked `hero` on `v1.5.0`; `v1.4.0` used `ExportCarlaObstacles=1`, `50.2 -> 0.0 km/h`) + `DisableMassTraffic` / `DisableMassCrowd` CVars + `ALSM.cpp` fix ([carla#10366](https://github.com/carla-simulator/carla/issues/10366), [PR #10369](https://github.com/carla-simulator/carla/pull/10369)) | `tools/carla_mass_bridge.py --test-yielding` |
 | Synthesised `2.5 m` sidewalk approximations | `xodr_to_recast_obj.py --zonegraph` meshes Epic's `7,846` / `59,384` authored pedestrian lanes (`1` connected island, `30/30` walkers moving) | `tools/carla_walkers.py` |
 | `Integrate-CarlaIntoCitySample.ps1 -Undo` left CARLA patch & HKCU engine entry | Added `-RevertCarlaPatch` and `-RemoveEngineRegistration` switches to `-Undo` | `tools/Integrate-CarlaIntoCitySample.ps1` |

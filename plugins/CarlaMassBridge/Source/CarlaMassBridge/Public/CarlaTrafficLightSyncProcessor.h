@@ -97,6 +97,14 @@ private:
         int32 CrosswalkLaneIndex = INDEX_NONE;
         TArray<int32> WaitingLaneIndices;
         TArray<FZoneGraphTrafficLaneData *> ConflictingVehicleLanes;
+        /// Crowd lane length, kerb to kerb (cm).
+        float LengthCm = 0.0f;
+        /// Mode 2 state applied last frame, kept while the CARLA plan is unreadable.
+        bool bOpen = false;
+        /// Set once a crossing approach has been seen green or yellow, so the
+        /// red window is measured from its start.
+        bool bConflictWasOpen = false;
+        bool bWarnedWindowTooShort = false;
     };
 
     struct FBoundIntersectionInfo

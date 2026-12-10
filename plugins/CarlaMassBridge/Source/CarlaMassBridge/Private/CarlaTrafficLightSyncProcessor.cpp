@@ -14,6 +14,7 @@
 #include "Carla/Game/CarlaStatics.h"
 #include "Carla/Traffic/TrafficLightBase.h"
 #include "Carla/Traffic/TrafficLightComponent.h"
+#include "Carla/Traffic/TrafficLightController.h"
 #include "Carla/Traffic/TrafficLightGroup.h"
 #include "Carla/Traffic/TrafficLightState.h"
 #include "Carla/Vehicle/CarlaWheeledVehicle.h"
@@ -66,6 +67,99 @@ namespace
            "  0: keep CARLA poles visible and state-synced (default)\n"
            "  1: hide bound CARLA pole meshes"),
       ECVF_Default);
+
+  static TAutoConsoleVariable<float> CVarCarlaCrosswalkWalkSpeed(
+      TEXT("carla.MassBridge.CrosswalkWalkSpeed"),
+      1.2f,
+      TEXT("Mode 2: walking speed (m/s) used for pedestrian clearance. A crosswalk lets "
+           "pedestrians start only while every crossing approach stays red for at least "
+           "length / speed + CrosswalkClearanceMargin seconds, read from the CARLA "
+           "controller plan.\n"
+           "  <= 0: legacy rule (open whenever the crossing approaches are red)\n"
+           "  1.2 : default"),
+      ECVF_Default);
+
+  static TAutoConsoleVariable<float> CVarCarlaCrosswalkClearanceMargin(
+      TEXT("carla.MassBridge.CrosswalkClearanceMargin"),
+      1.0f,
+      TEXT("Mode 2: seconds added to each crosswalk's walking time (default 1.0)."),
+      ECVF_Default);
+
+  /// Seconds until a CARLA light next shows green, from its group's controller
+  /// plan: 0 while green, max() while its group is frozen on another state,
+  /// and < 0 when the active controller cannot be identified this frame.
+  /// Assumes each controller cycles Green -> Yellow -> Red, as CARLA builds them.
+  double SecondsUntilGreen(UTrafficLightComponent *Comp)
+  {
+    if (Comp->GetLightState() == ETrafficLightState::Green)
+    {
+      return 0.0;
+    }
+    UTrafficLightController *Own = Comp->GetController();
+    ATrafficLightGroup *Group = Comp->GetGroup();
+    if (Own == nullptr || Group == nullptr)
+    {
+      return -1.0;
+    }
+    if (Group->IsFrozen())
+    {
+      return TNumericLimits<double>::Max();
+    }
+    const TArray<TObjectPtr<UTrafficLightController>> &Ctrls = Group->GetControllers();
+    const int32 Num = Ctrls.Num();
+    auto Cycle = [](const UTrafficLightController *C)
+    { return double(C->GetGreenTime()) + C->GetYellowTime() + C->GetRedTime(); };
+    auto Remaining = [](const UTrafficLightController *C)
+    {
+      // Idle controllers rest on Red with ElapsedTime 0; the active one is
+      // somewhere in its own Green -> Yellow -> Red.
+      const ETrafficLightState S = C->GetCurrentState().State;
+      double Left = FMath::Max(0.0, double(C->GetCurrentState().Time) - C->GetElapsedTime());
+      if (S == ETrafficLightState::Green)
+      {
+        Left += C->GetYellowTime() + C->GetRedTime();
+      }
+      else if (S == ETrafficLightState::Yellow)
+      {
+        Left += C->GetRedTime();
+      }
+      return Left;
+    };
+    int32 Active = INDEX_NONE;
+    int32 OwnIdx = INDEX_NONE;
+    for (int32 I = 0; I < Num; ++I)
+    {
+      const UTrafficLightController *C = Ctrls[I];
+      if (C == nullptr)
+      {
+        return -1.0;
+      }
+      if (C == Own)
+      {
+        OwnIdx = I;
+      }
+      if (Active == INDEX_NONE &&
+          (C->GetCurrentState().State != ETrafficLightState::Red || C->GetElapsedTime() > 0.0f))
+      {
+        Active = I;
+      }
+    }
+    if (Active == INDEX_NONE || OwnIdx == INDEX_NONE)
+    {
+      return -1.0;
+    }
+    double T = Remaining(Ctrls[Active]);
+    for (int32 Step = 1; Step < Num; ++Step)
+    {
+      const int32 I = (Active + Step) % Num;
+      if (I == OwnIdx)
+      {
+        return T;
+      }
+      T += Cycle(Ctrls[I]);
+    }
+    return T; // own controller is active and past green: wait a full round
+  }
 
   struct FApproachBoxSample
   {
@@ -1163,6 +1257,7 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
                     }
                     FCrosswalkRecord Rec;
                     Rec.CrosswalkLaneIndex = CWIdx;
+                    UE::ZoneGraph::Query::GetLaneLength(*Storage, CWIdx, Rec.LengthCm);
 
                     TArray<FZoneGraphLinkedLane> Links;
                     UE::ZoneGraph::Query::GetLinkedLanes(
@@ -1209,11 +1304,16 @@ void UCarlaTrafficLightSyncProcessor::RebuildBindingsIfNeeded(
     BoundCarlaLightCount = LiveCarlaLights;
     BoundMassIntersectionCount = LiveMassIntersections;
 
+    int32 CrosswalkLanes = 0;
+    for (const FBoundIntersectionInfo &Info : BoundIntersections)
+    {
+        CrosswalkLanes += Info.Crosswalks.Num();
+    }
     UE_LOG(LogCarlaCitySample, Log,
            TEXT("CarlaTrafficLightSync: bound %d/%d CARLA traffic lights across %d Mass intersections "
-                "(%d direct FMassTrafficLight, %d lane-state, %d unmatched, %d groups)"),
+                "(%d direct FMassTrafficLight, %d lane-state, %d unmatched, %d groups, %d crosswalk lanes)"),
            Bindings.Num(), LiveCarlaLights, Intersections.Num(),
-           DirectLightMatches, LaneStateMatches, UnmatchedCarlaLights, ManagedGroups.Num());
+           DirectLightMatches, LaneStateMatches, UnmatchedCarlaLights, ManagedGroups.Num(), CrosswalkLanes);
 }
 
 void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
@@ -1347,6 +1447,9 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
 
         TMap<FZoneGraphTrafficLaneData *, FLaneDesiredState> DesiredLanes;
         TMap<FMassEntityHandle, TPair<bool, bool>> IntersectionGreenYellow;
+        // Seconds until each controlled lane's CARLA light turns green; < 0 when
+        // the plan cannot be read this frame.
+        TMap<FZoneGraphTrafficLaneData *, double> LaneSecondsUntilGreen;
 
         for (const FBoundIntersectionInfo &Info : BoundIntersections)
         {
@@ -1408,6 +1511,7 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
                 }
             }
 
+            const double UntilGreen = SecondsUntilGreen(B.CarlaComponent.Get());
             for (FZoneGraphTrafficLaneData *Lane : B.ControlledLanes)
             {
                 if (Lane != nullptr)
@@ -1415,6 +1519,8 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
                     FLaneDesiredState &State = DesiredLanes.FindOrAdd(Lane);
                     State.bGreen |= bIsGreen;
                     State.bYellow |= bIsYellow;
+                    double &Until = LaneSecondsUntilGreen.FindOrAdd(Lane, TNumericLimits<double>::Max());
+                    Until = (Until < 0.0 || UntilGreen < 0.0) ? -1.0 : FMath::Min(Until, UntilGreen);
                 }
             }
         }
@@ -1447,7 +1553,9 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
         }
 
         UMassCrowdSubsystem *CrowdSub = World->GetSubsystem<UMassCrowdSubsystem>();
-        for (const FBoundIntersectionInfo &Info : BoundIntersections)
+        const float WalkSpeed = CVarCarlaCrosswalkWalkSpeed.GetValueOnGameThread();
+        const float ClearanceMargin = FMath::Max(0.0f, CVarCarlaCrosswalkClearanceMargin.GetValueOnGameThread());
+        for (FBoundIntersectionInfo &Info : BoundIntersections)
         {
             if (!EntityManager.IsEntityActive(Info.Entity))
             {
@@ -1461,9 +1569,10 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
             const bool bAnyYellow = GY.Value;
 
             TSet<int32> OpenedCrosswalkIndices;
-            for (const FCrosswalkRecord &Rec : Info.Crosswalks)
+            for (FCrosswalkRecord &Rec : Info.Crosswalks)
             {
                 bool bConflictingVehicleOpen = false;
+                double UntilConflictGreen = TNumericLimits<double>::Max();
                 for (FZoneGraphTrafficLaneData *ConflictLane : Rec.ConflictingVehicleLanes)
                 {
                     if (const FLaneDesiredState *State = DesiredLanes.Find(ConflictLane))
@@ -1474,11 +1583,59 @@ void UCarlaTrafficLightSyncProcessor::Execute(FMassEntityManager &EntityManager,
                             break;
                         }
                     }
+                    if (const double *Until = LaneSecondsUntilGreen.Find(ConflictLane))
+                    {
+                        UntilConflictGreen = (UntilConflictGreen < 0.0 || *Until < 0.0)
+                                                 ? -1.0 : FMath::Min(UntilConflictGreen, *Until);
+                    }
                 }
 
-                // Open crosswalks whose crossing approaches/through-exits are all red,
-                // closing during pure-yellow clearance intervals before phase transitions.
-                const bool bOpenCrosswalk = !bConflictingVehicleOpen && (bAnyGreen || !bAnyYellow);
+                // A crosswalk opens only while its crossing approaches are red, and
+                // lets pedestrians start only if those approaches stay red long enough
+                // to walk across (issue #17). Pedestrians already on it keep walking;
+                // MassTraffic vehicles yield to them (CarlaMassTrafficSafetyProcessor).
+                bool bOpenCrosswalk;
+                if (WalkSpeed <= 0.0f)
+                {
+                    bOpenCrosswalk = !bConflictingVehicleOpen && (bAnyGreen || !bAnyYellow);
+                }
+                else if (bConflictingVehicleOpen)
+                {
+                    bOpenCrosswalk = false;
+                    Rec.bConflictWasOpen = true;
+                }
+                else if (UntilConflictGreen < 0.0)
+                {
+                    bOpenCrosswalk = Rec.bOpen; // plan unreadable for a frame: hold
+                }
+                else
+                {
+                    const double NeededSeconds = Rec.LengthCm / (100.0 * WalkSpeed) + ClearanceMargin;
+                    bOpenCrosswalk = UntilConflictGreen >= NeededSeconds;
+                    if (Rec.bConflictWasOpen && !bOpenCrosswalk && !Rec.bWarnedWindowTooShort)
+                    {
+                        static bool bWarnedAny = false;
+                        if (!bWarnedAny)
+                        {
+                            UE_LOG(LogCarlaCitySample, Warning,
+                                   TEXT("CarlaTrafficLightSync: some crosswalks get less red on their crossing "
+                                        "approaches than walking across takes (length / "
+                                        "carla.MassBridge.CrosswalkWalkSpeed + CrosswalkClearanceMargin), so "
+                                        "pedestrians do not start there. Lengthen the CARLA light times, or set "
+                                        "carla.MassBridge.CrosswalkWalkSpeed 0 for the v1.4.0 rule. Each such "
+                                        "crosswalk is listed once below."));
+                            bWarnedAny = true;
+                        }
+                        UE_LOG(LogCarlaCitySample, Log,
+                               TEXT("CarlaTrafficLightSync: crosswalk lane %d (%.1f m) needs %.1f s of red, "
+                                    "gets %.1f s"),
+                               Rec.CrosswalkLaneIndex, Rec.LengthCm / 100.0f, NeededSeconds,
+                               UntilConflictGreen);
+                        Rec.bWarnedWindowTooShort = true;
+                    }
+                    Rec.bConflictWasOpen = false;
+                }
+                Rec.bOpen = bOpenCrosswalk;
                 if (bOpenCrosswalk)
                 {
                     OpenedCrosswalkIndices.Add(Rec.CrosswalkLaneIndex);

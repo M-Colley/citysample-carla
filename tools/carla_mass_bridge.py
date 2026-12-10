@@ -40,6 +40,20 @@ except ImportError:
 PREFIX = ("vehicle.mass", "walker.mass")
 
 
+def spawn_gap_m(speed_ms: float) -> float | None:
+    """Where to park the hero ahead of a Mass car moving at speed_ms.
+
+    For 2.5 s after a CARLA vehicle appears, UCarlaMassTrafficSafetyProcessor
+    recycles any Mass car behind it inside its braking need (spawn-zone
+    protection in CarlaMassTrafficSafetySubsystem.cpp), so a hero parked 26 m
+    ahead of a 30 km/h car removes the car under test. This returns a gap that
+    stays outside that need for the whole 2.5 s, or None above 60 m.
+    """
+    need = min(42.0, 1.1 * speed_ms + speed_ms * speed_ms / 13.0 + 4.5)
+    gap = max(26.0, 6.0 + 2.5 * speed_ms + need)
+    return gap if gap <= 60.0 else None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("--host", default="127.0.0.1")
@@ -74,7 +88,7 @@ def main() -> int:
         actors = world.get_actors()
         proxies = [a for a in actors if a.type_id.startswith(PREFIX)]
 
-    print(f"\n=== registry ===")
+    print("\n=== registry ===")
     print(f"  actors total   : {len(actors):,}")
     n_veh = sum(1 for a in proxies if a.type_id.startswith("vehicle.mass."))
     n_ped = sum(1 for a in proxies if a.type_id.startswith("walker.mass."))
@@ -107,7 +121,6 @@ def main() -> int:
 
     print(f"\n=== motion over {args.seconds:.0f}s ===")
     first = {p.id: p.get_transform().location for p in proxies}
-    t0 = time.time()
     time.sleep(args.seconds)
     moved, gone, still = 0, 0, 0
     speeds = []
@@ -146,7 +159,7 @@ def main() -> int:
             bp.set_attribute("role_name", "hero")
 
         yield_ok = False
-        for attempt in range(4):
+        for attempt in range(8):
             live_vehs = [a for a in world.get_actors() if a.type_id.startswith("vehicle.mass.")]
             best = None
             for mv in live_vehs:
@@ -157,15 +170,21 @@ def main() -> int:
                 wp = cmap.get_waypoint(mv.get_transform().location, project_to_road=True)
                 if wp is None or wp.is_junction:
                     continue
-                ahead = wp.next(26.0)
+                gap_m = spawn_gap_m(spd_kmh / 3.6)
+                if gap_m is None:
+                    continue
+                # Unobstructed approach: no other Mass vehicle between the car
+                # and the hero, or the car would follow that one instead.
+                path = [w for d in range(4, int(gap_m), 4) for w in wp.next(float(d))[:1]]
+                ahead = wp.next(gap_m)
                 if not ahead or ahead[0].is_junction:
                     continue
                 # Ensure no other actor is already sitting at the target spot
                 tgt = ahead[0].transform
                 tgt.location.z += 0.35
-                clear = all(
-                    a.get_transform().location.distance(tgt.location) > 9.0
-                    for a in live_vehs if a.id != mv.id
+                others = [a.get_transform().location for a in live_vehs if a.id != mv.id]
+                clear = all(o.distance(tgt.location) > 9.0 for o in others) and all(
+                    o.distance(w.transform.location) > 2.0 for o in others for w in path
                 )
                 if clear:
                     best = (spd_kmh, mv, tgt)
@@ -175,6 +194,7 @@ def main() -> int:
                 continue
 
             init_spd, target_mv, spawn_tf = best
+            m_start = target_mv.get_transform().location
             hero = world.try_spawn_actor(bp, spawn_tf)
             if hero is None:
                 time.sleep(1.0)
@@ -183,10 +203,11 @@ def main() -> int:
                 hero.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
                 min_gap = float("inf")
                 min_spd = init_spd
-                t_end = time.time() + 12.0
+                t_end = time.time() + 15.0
                 while time.time() < t_end:
                     time.sleep(0.25)
                     if not target_mv.is_alive:
+                        print("  approaching Mass vehicle left the proxy set (LOD churn or proxy cap)")
                         break
                     h_loc = hero.get_transform().location
                     m_loc = target_mv.get_transform().location
@@ -196,7 +217,8 @@ def main() -> int:
                     min_gap = min(min_gap, gap)
                     if gap < 24.0:
                         min_spd = min(min_spd, spd)
-                print(f"  approaching Mass vehicle initial speed : {init_spd:.1f} km/h")
+                print(f"  approaching Mass vehicle initial speed : {init_spd:.1f} km/h, "
+                      f"hero parked {spawn_tf.location.distance(m_start):.0f} m ahead")
                 print(f"  minimum speed behind CARLA hero        : {min_spd:.1f} km/h")
                 print(f"  closest centre-to-centre gap           : {min_gap:.2f} m (> 3.5 m = no overlap)")
                 yield_ok = (min_spd <= max(5.0, 0.25 * init_spd) and min_gap > 3.5)
@@ -210,9 +232,9 @@ def main() -> int:
           f"{'proxies track live Mass entities' if ok else 'no proxy moved; they may be frozen'}")
     print("\nNote: proxies are READ-ONLY (dormant IDs >= 0x80000000) and center on")
     print("role_name='hero' when present (or the spectator; carla.MassBridge.FollowHero).")
-    print("With ExportCarlaObstacles=1 (default) and the CARLA 1.0 ALSM dormant-actor")
-    print("patch applied, yielding is two-way: Traffic Manager yields to Mass proxies")
-    print("and Epic's MassTraffic brakes for CARLA vehicles and walkers.")
+    print("Yielding is two-way: with the CARLA 1.0 ALSM dormant-actor patch, Traffic")
+    print("Manager yields to Mass proxies, and carla.MassBridge.RightOfWay (default 1)")
+    print("makes MassTraffic yield to CARLA vehicles and walkers along each Mass car's path.")
     return 0 if ok else 1
 
 
