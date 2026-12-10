@@ -32,6 +32,11 @@
 .PARAMETER Undo
     Revert: remove what was added and restore the backups.
 
+.PARAMETER BridgeOnly
+    Re-copy plugins/CarlaMassBridge and change nothing else. The CARLA plugins
+    keep their Binaries, so the next build recompiles only CarlaMassBridge
+    (about a minute instead of about 15). Stop the server first.
+
 .PARAMETER CheckOnly
     Check the source, assets, patch and map inputs without changing either checkout.
 
@@ -49,6 +54,7 @@
 
 .EXAMPLE
     powershell -File tools\Integrate-CarlaIntoCitySample.ps1
+    powershell -File tools\Integrate-CarlaIntoCitySample.ps1 -BridgeOnly
     powershell -File tools\Integrate-CarlaIntoCitySample.ps1 -Undo
 #>
 [CmdletBinding()]
@@ -62,6 +68,7 @@ param(
     [string] $BigCityOpenDrive,
     [string] $BigCityNavMesh,
     [switch] $CheckOnly,
+    [switch] $BridgeOnly,
     [switch] $Undo,
     [switch] $RevertCarlaPatch,
     [switch] $RemoveEngineRegistration
@@ -155,6 +162,39 @@ function Remove-Tree([string]$p) {
     }
 }
 
+# CarlaMassBridge is OURS, and it lives in this repository rather than in
+# CARLA's tree - so it is copied from here. It carries two things CARLA cannot
+# do by itself on a City Sample map: the Mass -> CARLA actor bridge, and the
+# FastGeo semantic tagger.
+#
+# Note the asymmetry with the plugin loop in the main body: those plugins are re-copied from the
+# CARLA tree on every run, so editing them in the project is pointless (the
+# next integrate overwrites them - edit CARLA's tree and re-run). This one is
+# copied from the repo for the same reason. Edit it HERE.
+function Copy-MassBridge {
+    $bridgeSrc = Join-Path $PSScriptRoot "..\plugins\CarlaMassBridge"
+    if (Test-Path $bridgeSrc) {
+        $bridgeDst = Join-Path $CitySample "Plugins\CarlaMassBridge"
+        # Keep Binaries/Intermediate: this is the plugin under active development
+        # and blowing away its build output on every integrate costs a full
+        # rebuild for nothing.
+        if (-not (Test-Path $bridgeDst)) { New-Item -ItemType Directory -Path $bridgeDst -Force | Out-Null }
+        foreach ($item in Get-ChildItem (Resolve-Path $bridgeSrc)) {
+            if ($item.Name -in @("Binaries", "Intermediate")) { continue }
+            $target = Join-Path $bridgeDst $item.Name
+            # Copy-Item -Recurse onto an EXISTING directory copies INTO it, so a
+            # second run would produce Source\Source\... and UBT then finds two
+            # CarlaMassBridge.Build.cs files and fails with CS0101. Clear the
+            # target first.
+            if ($item.PSIsContainer) { Remove-Tree $target }
+            Copy-Item $item.FullName $target -Recurse -Force
+        }
+        Ok "Plugins\CarlaMassBridge"
+    } else {
+        Note "plugins\CarlaMassBridge not found - no Mass bridge, no FastGeo tagger"
+    }
+}
+
 # Insert $new after index $at. Slicing $lines[($at + 1)..($lines.Count - 1)]
 # looks equivalent and is not: when $at is the last line that range runs
 # BACKWARDS (Count..Count-1), PowerShell silently skips the out-of-range index,
@@ -184,6 +224,16 @@ function Restore([string]$path) {
     } else {
         Note "no backup for $(Split-Path $path -Leaf)"
     }
+}
+
+# ---------------------------------------------------------------------------
+# -BridgeOnly: re-copy the bridge plugin and leave everything else as it is.
+# ---------------------------------------------------------------------------
+if ($BridgeOnly) {
+    if (-not (Test-Path -LiteralPath $uproject)) { throw "not a City Sample project: $CitySample" }
+    Copy-MassBridge
+    Say "Now run tools\Build-CarlaCity.ps1; only CarlaMassBridge recompiles." "Cyan"
+    exit 0
 }
 
 # ---------------------------------------------------------------------------
@@ -521,36 +571,7 @@ foreach ($p in $PLUGINS) {
     Ok "Plugins\$p"
 }
 
-# CarlaMassBridge is OURS, and it lives in this repository rather than in
-# CARLA's tree - so it is copied from here. It carries two things CARLA cannot
-# do by itself on a City Sample map: the Mass -> CARLA actor bridge, and the
-# FastGeo semantic tagger.
-#
-# Note the asymmetry with the loop above: those plugins are re-copied from the
-# CARLA tree on every run, so editing them in the project is pointless (the
-# next integrate overwrites them - edit CARLA's tree and re-run). This one is
-# copied from the repo for the same reason. Edit it HERE.
-$bridgeSrc = Join-Path $PSScriptRoot "..\plugins\CarlaMassBridge"
-if (Test-Path $bridgeSrc) {
-    $bridgeDst = Join-Path $CitySample "Plugins\CarlaMassBridge"
-    # Keep Binaries/Intermediate: this is the plugin under active development
-    # and blowing away its build output on every integrate costs a full
-    # rebuild for nothing.
-    if (-not (Test-Path $bridgeDst)) { New-Item -ItemType Directory -Path $bridgeDst -Force | Out-Null }
-    foreach ($item in Get-ChildItem (Resolve-Path $bridgeSrc)) {
-        if ($item.Name -in @("Binaries", "Intermediate")) { continue }
-        $target = Join-Path $bridgeDst $item.Name
-        # Copy-Item -Recurse onto an EXISTING directory copies INTO it, so a
-        # second run would produce Source\Source\... and UBT then finds two
-        # CarlaMassBridge.Build.cs files and fails with CS0101. Clear the
-        # target first.
-        if ($item.PSIsContainer) { Remove-Tree $target }
-        Copy-Item $item.FullName $target -Recurse -Force
-    }
-    Ok "Plugins\CarlaMassBridge"
-} else {
-    Note "plugins\CarlaMassBridge not found - no Mass bridge, no FastGeo tagger"
-}
+Copy-MassBridge
 
 foreach ($p in @("Carla", "CarlaTools")) {
     $dst = Join-Path $CitySample "Plugins\$p"

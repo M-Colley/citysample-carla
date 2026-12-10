@@ -51,12 +51,14 @@ namespace
 
   static TAutoConsoleVariable<int32> CVarCarlaExportObstaclesToMass(
       TEXT("carla.MassBridge.ExportCarlaObstacles"),
-      1,
+      0,
       TEXT("Publish live CARLA vehicles and walkers into Epic's Mass ECS as "
-           "FMassTrafficObstacleTag entities so ambient MassTraffic cars brake "
-           "and yield instead of driving through CARLA actors.\n"
-           "  0: off\n"
-           "  1: on (default)"),
+           "FMassTrafficObstacleTag entities. MassTraffic tests these as circles "
+           "along a straight forward ray, so a CARLA car in the next lane stopped "
+           "Mass cars; carla.MassBridge.RightOfWay replaces this with checks along "
+           "each Mass vehicle's lane path.\n"
+           "  0: off (default)\n"
+           "  1: on (v1.4.0 behaviour)"),
       ECVF_Default);
 
   static TAutoConsoleVariable<int32> CVarCarlaDisableMassTraffic(

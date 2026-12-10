@@ -42,6 +42,7 @@ copy. Do not ignore that warning.
 
 ```bash
 powershell -File tools\Integrate-CarlaIntoCitySample.ps1   # copies + patches (upgrades older patches cleanly)
+powershell -File tools\Integrate-CarlaIntoCitySample.ps1 -BridgeOnly   # only plugins/CarlaMassBridge, ~2 min rebuild
 powershell -File tools\Build-CarlaCity.ps1                 # ~45 s for CarlaMassBridge, ~15 min for full Carla
 powershell -File tools\Run-CarlaCity.ps1 -ExecCmds "carla.MassBridge.Enable 1"
 ```
@@ -69,6 +70,7 @@ python tools/verify_sensors.py                           # lidar, radar, raytrac
 python tools/carla_walkers.py --walkers 30               # navmesh, spawning, actual movement
 python tools/carla_traffic_lights.py --watch 32 --verify-sync
 python tools/carla_mass_bridge.py --test-yielding        # Epic's traffic/crowd + two-way braking
+python tools/carla_junction_safety.py --scenario all     # Mode 2 junctions: contacts, left turns, crosswalks
 python tools/segmentation_census.py --settle 25          # RUN IT TWICE, see below
 python tools/carla_probe.py                              # what the server is actually serving
 ```
@@ -77,6 +79,10 @@ Every Python converter has `--selftest` and needs no server.
 
 **Measurements that lie if you take them once:**
 
+- **Anything that needs moving Mass traffic under `SyncTrafficLights 1`**:
+  MassTraffic stops within about 4 minutes of startup (`KNOWN-LIMITATIONS.md`
+  §1.6), so `carla_mass_bridge.py --test-yielding` reports INCONCLUSIVE when
+  run later. Run it within the first 2 minutes, or use `SyncTrafficLights 2`.
 - **`segmentation_census.py`**: World Partition cells around `hero` take ~20-25 s
   to finish streaming on cold boot (`Unlabeled` starts high on `Big_City_LVL` and
   settles at `0.0 %-0.4 %` once cells register, with `0.00 %` `R > 29` from Run 1).

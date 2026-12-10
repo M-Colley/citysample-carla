@@ -9,8 +9,8 @@ authors:
     # orcid: "https://orcid.org/0000-0000-0000-0000"
 repository-code: "https://github.com/M-Colley/citysample-carla"
 doi: "10.5281/zenodo.22306770"
-version: v1.4.0
-date-released: "2026-12-06"
+version: v1.5.0
+date-released: "2026-12-10"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.22306770"
@@ -30,7 +30,9 @@ abstract: >-
   controllers (including MassCrowd crosswalk gating), mandatory STOP-sign
   enforcement across OpenDRIVE and FastGeo SM_StopSign_A props, a two-way Mass
   ECS bridge with per-mesh 3D vehicle and trailer bounds, citywide parked-vehicle
-  environment objects, spawn and cross-traffic safety guards, MassCrowd
+  environment objects, spawn safety guards, right-of-way yielding of Epic's
+  traffic to CARLA vehicles, walkers and pedestrians along each vehicle's lane
+  path, pedestrian clearance at synchronised crosswalks, MassCrowd
   collision-sensor detection, remote World Partition streaming anchors,
   real-time HDR automotive rear-view and wing mirrors across CARLA vehicles, an
   out-of-the-box semantic tagger for geometry streamed through FastGeoStreaming

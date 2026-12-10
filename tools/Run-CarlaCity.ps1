@@ -8,8 +8,11 @@
     GameInstanceClass to UCarlaGameInstance, the CARLA RPC server comes up on
     port 2000 by itself; no separate CarlaUnreal.exe is involved.
 
-    Waits until the port actually accepts a connection before returning, so a
-    caller can chain a client script immediately.
+    Waits until the port accepts a connection and the engine has finished
+    initialising before returning, so a caller can chain a client script
+    immediately. CARLA opens the port when the map's episode starts; on a cold
+    asset registry the engine finishes initialising minutes later, and clients
+    time out until then.
 
 .PARAMETER Map
     Which City Sample level (Small_City_LVL or Big_City_LVL). Small_City_LVL
@@ -235,6 +238,7 @@ Write-Host "`nwaiting for the server (pid $($proc.Id)); the first load builds sh
 
 $sw = [Diagnostics.Stopwatch]::StartNew()
 $ready = $false
+$portOpenSince = $null
 while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
     if ($proc.HasExited) {
         Write-Host "`nthe editor exited early (code $($proc.ExitCode))" -ForegroundColor Red
@@ -243,12 +247,20 @@ while ($sw.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         }
         throw "server process died - see $log"
     }
+    $portOpen = $false
     $t = New-Object System.Net.Sockets.TcpClient
     try {
         $t.Connect("127.0.0.1", $Port)
-        if ($t.Connected) { $ready = $true }
+        $portOpen = $t.Connected
     } catch { } finally { $t.Close() }
-    if ($ready) { break }
+    if ($portOpen) {
+        if ($null -eq $portOpenSince) { $portOpenSince = $sw.Elapsed.TotalSeconds }
+        # UE logs this line once FEngineLoop::Init returns. Accept the open port
+        # alone after 10 min in case logging is off.
+        $initialised = (Test-Path $log) -and
+            (Select-String -Path $log -Pattern 'Engine is initialized' -SimpleMatch -Quiet)
+        if ($initialised -or ($sw.Elapsed.TotalSeconds - $portOpenSince) -gt 600) { $ready = $true; break }
+    }
 
     Start-Sleep -Seconds 5
     if ([int]$sw.Elapsed.TotalSeconds % 60 -lt 5) {

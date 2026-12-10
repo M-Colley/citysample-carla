@@ -27,6 +27,11 @@ jobs:
           python tools/masstraffic_lights_to_json.py --selftest
           python tools/add_signals_to_xodr.py --selftest
 
+      - name: Run junction-metric --selftest
+        run: |
+          python -m pip install --quiet numpy shapely
+          python tools/carla_junction_safety.py --selftest
+
       - name: Byte-compile all Python tools
         run: python -m py_compile tools/*.py
 
