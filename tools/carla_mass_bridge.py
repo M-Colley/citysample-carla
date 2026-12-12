@@ -59,7 +59,7 @@ def spawn_gap_m(speed_ms: float) -> float | None:
     return gap if gap <= 60.0 else None
 
 
-MOVE_M = 5.0          # distance a handed-over vehicle has to cover
+MOVE_M = 5.0  # distance a handed-over vehicle has to cover
 MOVE_WINDOW_S = 20.0  # time allowed for it
 HELD_WINDOW_S = 60.0  # time allowed while held at a red light or behind a vehicle
 QUEUE_M = 15.0  # a vehicle this close ahead in the same lane holds a handed-over car
@@ -70,7 +70,9 @@ TRACE_STEP_S = 0.1
 # Largest plausible move between two polls: 144 km/h for 0.1 s, the speed cap
 # of the bridge's derived proxy velocity, with margin for a late snapshot.
 JUMP_M = 8.0
-STANDIN_EXPIRE_S = 2.5  # kStandInExpireSeconds in CarlaMassPedestrianCollisionSubsystem.cpp
+STANDIN_EXPIRE_S = (
+    2.5  # kStandInExpireSeconds in CarlaMassPedestrianCollisionSubsystem.cpp
+)
 ISOLATED_M = 4.0  # no other pedestrian this close to the collision target
 CONTACT_S = 1.5  # how long the car is held on the pedestrian per contact
 
@@ -114,7 +116,9 @@ def watch_distance(world, actor_id: int, start, window_s: float = MOVE_WINDOW_S)
     return dist, waited
 
 
-def trace(world, actor_id: int, seconds: float, step: float = TRACE_STEP_S) -> list | None:
+def trace(
+    world, actor_id: int, seconds: float, step: float = TRACE_STEP_S
+) -> list | None:
     """The actor's location every `step` s for `seconds`, or None if it disappears."""
     points = []
     for _ in range(round(seconds / step)):
@@ -127,9 +131,11 @@ def trace(world, actor_id: int, seconds: float, step: float = TRACE_STEP_S) -> l
 
 
 def is_handed_over(actor) -> bool:
-    return (actor is not None
-            and not actor.type_id.startswith(("vehicle.mass.", "walker.mass."))
-            and actor.attributes.get("role_name") == HANDOVER_ROLE)
+    return (
+        actor is not None
+        and not actor.type_id.startswith(("vehicle.mass.", "walker.mass."))
+        and actor.attributes.get("role_name") == HANDOVER_ROLE
+    )
 
 
 def fresh_actor(host: str, port: int, actor_id: int):
@@ -213,8 +219,9 @@ def test_collision(world) -> bool:
     sensor = None
     try:
         car.set_simulate_physics(False)
-        sensor = world.spawn_actor(bplib.find("sensor.other.collision"), carla.Transform(),
-                                   attach_to=car)
+        sensor = world.spawn_actor(
+            bplib.find("sensor.other.collision"), carla.Transform(), attach_to=car
+        )
         events = []
         sensor.listen(events.append)
         advance(world, 0.5)
@@ -238,7 +245,9 @@ def test_collision(world) -> bool:
     ):
         state = "active" if active else "dormant"
         mark = "includes" if walker.id in named else "MISSES"
-        print(f"  {label}    : {named} ({mark} the pedestrian's proxy, {state} while bound)")
+        print(
+            f"  {label}    : {named} ({mark} the pedestrian's proxy, {state} while bound)"
+        )
     return walker.id in first and walker.id in second and not active1 and not active2
 
 
@@ -249,7 +258,10 @@ def hold_reason(world, actor_id: int) -> str:
         return ""
     light = car.get_traffic_light()
     # At a STOP sign this is the hidden helper, a carla.TrafficSign without state.
-    if isinstance(light, carla.TrafficLight) and light.state != carla.TrafficLightState.Green:
+    if (
+        isinstance(light, carla.TrafficLight)
+        and light.state != carla.TrafficLightState.Green
+    ):
         return f"at a {str(light.state).lower()} light"
     here = car.get_transform()
     fwd, right = here.get_forward_vector(), here.get_right_vector()
@@ -295,12 +307,16 @@ def _test_control(
     walkers = mass_proxies(world, "walker.mass.")
     print(f"  proxies before : {len(vehicles)} vehicles, {len(walkers)} pedestrians")
     if len(vehicles) < 3 * count or len(walkers) < count:
-        print(f"  FAIL: need >= {3 * count} vehicle and >= {count} pedestrian proxies "
-              f"(destroy {count} of each kind, keep others for the control tests)")
+        print(
+            f"  FAIL: need >= {3 * count} vehicle and >= {count} pedestrian proxies "
+            f"(destroy {count} of each kind, keep others for the control tests)"
+        )
         return False
     victims = vehicles[:count] + walkers[:count]
     # The control tests use vehicles that are not in the destroy set.
-    spare = [v for v in vehicles[count:] if v.type_id == "vehicle.mass.citysample"] or vehicles[count:]
+    spare = [
+        v for v in vehicles[count:] if v.type_id == "vehicle.mass.citysample"
+    ] or vehicles[count:]
     destroyed, refused = 0, 0
     for victim in victims:
         try:
@@ -324,7 +340,9 @@ def _test_control(
     advance(world, 20.0)
     recovered = len(mass_proxies(world, "vehicle.mass."))
     need = max(1, len(vehicles) - count // 2)
-    print(f"  vehicle proxies after 20 s : {recovered}  (before {len(vehicles)}, need >= {need})")
+    print(
+        f"  vehicle proxies after 20 s : {recovered}  (before {len(vehicles)}, need >= {need})"
+    )
     if recovered < need:
         print("  FAIL: Mass vehicle count did not recover")
         ok = False
@@ -334,10 +352,12 @@ def _test_control(
     if len(candidates) < handovers + 1:
         print("  FAIL: no proxies left for the control tests")
         return False
-    print(f"  per handover: largest move between {TRACE_STEP_S:.1f} s polls (need <= {JUMP_M:.0f} m plus the "
-          f"proxy's own largest step in the {PRE_TRACE_S:.1f} s before), "
-          f"rise above the proxy, distance driven (need > {MOVE_M:.0f} m in {MOVE_WINDOW_S:.0f} s, "
-          f"{HELD_WINDOW_S:.0f} s at a red light or behind a vehicle)")
+    print(
+        f"  per handover: largest move between {TRACE_STEP_S:.1f} s polls (need <= {JUMP_M:.0f} m plus the "
+        f"proxy's own largest step in the {PRE_TRACE_S:.1f} s before), "
+        f"rise above the proxy, distance driven (need > {MOVE_M:.0f} m in {MOVE_WINDOW_S:.0f} s, "
+        f"{HELD_WINDOW_S:.0f} s at a red light or behind a vehicle)"
+    )
     # The first set_autopilot() builds Traffic Manager's map and blocks for seconds,
     # while a moving proxy keeps driving under Mass. Build it before the first
     # handover, or that distance reads as a jump on handover.
@@ -377,20 +397,28 @@ def _test_control(
         dist, waited = points[0].distance(points[-1]), TRACE_S
         held = ""
         if dist <= MOVE_M:
-            more, extra = watch_distance(world, auto.id, points[0], MOVE_WINDOW_S - TRACE_S)
+            more, extra = watch_distance(
+                world, auto.id, points[0], MOVE_WINDOW_S - TRACE_S
+            )
             dist, waited = (more or 0.0), TRACE_S + extra
         if dist <= MOVE_M and (held := hold_reason(world, auto.id)):
             # Traffic Manager keeps a car at a red light or behind a stopped one.
-            more, extra = watch_distance(world, auto.id, points[0], HELD_WINDOW_S - waited)
+            more, extra = watch_distance(
+                world, auto.id, points[0], HELD_WINDOW_S - waited
+            )
             dist, waited = (more or 0.0), waited + extra
-        print(f"  {auto.id:#x} at {kmh:3.0f} km/h -> {seen.type_id:28s} role {seen.attributes.get('role_name')}: "
-              f"jump {jump:5.1f} m (own step {own_step:4.1f} m)  rise {rise:4.1f} m  "
-              f"drove {dist:5.1f} m in {waited:4.1f} s"
-              f"  (the holding client still reports {now.type_id})")
+        print(
+            f"  {auto.id:#x} at {kmh:3.0f} km/h -> {seen.type_id:28s} role {seen.attributes.get('role_name')}: "
+            f"jump {jump:5.1f} m (own step {own_step:4.1f} m)  rise {rise:4.1f} m  "
+            f"drove {dist:5.1f} m in {waited:4.1f} s"
+            f"  (the holding client still reports {now.type_id})"
+        )
         if held:
             print(f"    held {held} after {MOVE_WINDOW_S:.0f} s")
         if not is_handed_over(seen) or jump > JUMP_M + own_step or dist <= MOVE_M:
-            print("    FAIL: not handed over to a stock vehicle, displaced on handover, or did not drive")
+            print(
+                "    FAIL: not handed over to a stock vehicle, displaced on handover, or did not drive"
+            )
             ok = False
         now.set_autopilot(False)
 
@@ -398,7 +426,9 @@ def _test_control(
     if done < handovers:
         print(f"  FAIL: only {done} of {handovers} candidates were still mirrored")
         ok = False
-    ctrl = next((a for a in candidates[used:] if world.get_actor(a.id) is not None), None)
+    ctrl = next(
+        (a for a in candidates[used:] if world.get_actor(a.id) is not None), None
+    )
     if ctrl is None:
         print("  FAIL: no proxy left for apply_control")
         return False
@@ -417,7 +447,9 @@ def _test_control(
         print(f"  FAIL: actor {ctrl.id:#x} disappeared")
         return False
     seen = fresh_actor(host, port, ctrl.id)
-    print(f"  handed over    : {is_handed_over(seen)}  ({seen.type_id if seen else None})")
+    print(
+        f"  handed over    : {is_handed_over(seen)}  ({seen.type_id if seen else None})"
+    )
     print(f"  stopped by brake : {stopped}  (speed {speed_ms(now):.2f} m/s)")
     start = now.get_location()
     now.apply_control(carla.VehicleControl(throttle=1.0, brake=0.0, hand_brake=False))
@@ -425,8 +457,14 @@ def _test_control(
     if dist is None:
         print("  FAIL: actor disappeared")
         return False
-    print(f"  moved on throttle : {dist:.1f} m in {waited:.1f} s (need > {MOVE_M:.0f} m)")
-    if not is_handed_over(fresh_actor(host, port, ctrl.id)) or not stopped or dist <= MOVE_M:
+    print(
+        f"  moved on throttle : {dist:.1f} m in {waited:.1f} s (need > {MOVE_M:.0f} m)"
+    )
+    if (
+        not is_handed_over(fresh_actor(host, port, ctrl.id))
+        or not stopped
+        or dist <= MOVE_M
+    ):
         print("  FAIL: control had no effect")
         ok = False
     return ok
@@ -437,20 +475,42 @@ def main() -> int:
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=2000)
     ap.add_argument("--timeout", type=float, default=600.0)
-    ap.add_argument("--wait", type=float, default=45.0,
-                    help="how long to wait for the first proxy to appear")
-    ap.add_argument("--seconds", type=float, default=10.0,
-                    help="how long to watch the proxies move")
-    ap.add_argument("--test-yielding", action="store_true",
-                    help="park a CARLA hero car ahead of a moving Mass vehicle and verify it brakes")
-    ap.add_argument("--test-control", action="store_true",
-                    help="destroy proxies, then control proxies with set_autopilot and apply_control")
-    ap.add_argument("--handovers", type=int, default=5,
-                    help="proxies handed over by set_autopilot(True) in --test-control")
-    ap.add_argument("--control-count", type=int, default=3,
-                    help="proxies of each kind destroyed by --test-control")
-    ap.add_argument("--test-collision", action="store_true",
-                    help="hold a CARLA car with a collision sensor on a walking Mass pedestrian")
+    ap.add_argument(
+        "--wait",
+        type=float,
+        default=45.0,
+        help="how long to wait for the first proxy to appear",
+    )
+    ap.add_argument(
+        "--seconds", type=float, default=10.0, help="how long to watch the proxies move"
+    )
+    ap.add_argument(
+        "--test-yielding",
+        action="store_true",
+        help="park a CARLA hero car ahead of a moving Mass vehicle and verify it brakes",
+    )
+    ap.add_argument(
+        "--test-control",
+        action="store_true",
+        help="destroy proxies, then control proxies with set_autopilot and apply_control",
+    )
+    ap.add_argument(
+        "--handovers",
+        type=int,
+        default=5,
+        help="proxies handed over by set_autopilot(True) in --test-control",
+    )
+    ap.add_argument(
+        "--control-count",
+        type=int,
+        default=3,
+        help="proxies of each kind destroyed by --test-control",
+    )
+    ap.add_argument(
+        "--test-collision",
+        action="store_true",
+        help="hold a CARLA car with a collision sensor on a walking Mass pedestrian",
+    )
     args = ap.parse_args()
 
     client = carla.Client(args.host, args.port)
@@ -467,7 +527,10 @@ def main() -> int:
     deadline = time.time() + args.wait
     actors = world.get_actors()
     proxies = [a for a in actors if a.type_id.startswith(PREFIX)]
-    while not any(a.type_id.startswith(wanted) for a in proxies) and time.time() < deadline:
+    while (
+        not any(a.type_id.startswith(wanted) for a in proxies)
+        and time.time() < deadline
+    ):
         time.sleep(1.0)
         actors = world.get_actors()
         proxies = [a for a in actors if a.type_id.startswith(PREFIX)]
@@ -480,32 +543,43 @@ def main() -> int:
     print(f"  actors total   : {len(actors):,}")
     n_veh = sum(1 for a in proxies if a.type_id.startswith("vehicle.mass."))
     n_ped = sum(1 for a in proxies if a.type_id.startswith("walker.mass."))
-    print(f"  Mass proxies   : {len(proxies):,}  ({n_veh} vehicles, {n_ped} pedestrians)")
-    print(f"  types: {dict(collections.Counter(a.type_id for a in actors).most_common(5))}")
+    print(
+        f"  Mass proxies   : {len(proxies):,}  ({n_veh} vehicles, {n_ped} pedestrians)"
+    )
+    print(
+        f"  types: {dict(collections.Counter(a.type_id for a in actors).most_common(5))}"
+    )
     if n_ped == 0:
         print("  NOTE: no pedestrian proxies. Epic's crowd is bridged separately -")
         print("        check carla.MassBridge.MaxWalkers is not 0.")
 
     if not proxies:
         print("\nNO PROXIES. In order:")
-        print("  - was the server launched with -ExecCmds \"carla.MassBridge.Enable 1\"?")
+        print('  - was the server launched with -ExecCmds "carla.MassBridge.Enable 1"?')
         print("  - is the CarlaMassBridge plugin enabled in CitySample.uproject?")
         print("  - grep the server log for 'CarlaMassBridge'")
         return 1
 
     ids = [a.id for a in proxies]
-    print(f"  id range       : 0x{min(ids):X} .. 0x{max(ids):X}"
-          f"  ({'dormant range, good' if min(ids) >= 0x80000000 else 'NOT in the dormant range'})")
+    print(
+        f"  id range       : 0x{min(ids):X} .. 0x{max(ids):X}"
+        f"  ({'dormant range, good' if min(ids) >= 0x80000000 else 'NOT in the dormant range'})"
+    )
 
-    for label, pref, lo, hi in (("vehicle", "vehicle.mass.", 1.0, 20.0),
-                                ("walker ", "walker.mass.", 0.2, 2.0)):
-        ex = sorted(2 * p.bounding_box.extent.x
-                    for p in proxies if p.type_id.startswith(pref))
+    for label, pref, lo, hi in (
+        ("vehicle", "vehicle.mass.", 1.0, 20.0),
+        ("walker ", "walker.mass.", 0.2, 2.0),
+    ):
+        ex = sorted(
+            2 * p.bounding_box.extent.x for p in proxies if p.type_id.startswith(pref)
+        )
         if not ex:
             continue
         med = ex[len(ex) // 2]
-        print(f"  {label} size m : min {ex[0]:.2f} median {med:.2f} max {ex[-1]:.2f}"
-              f"  ({'plausible' if lo < med < hi else 'IMPLAUSIBLE - check units'})")
+        print(
+            f"  {label} size m : min {ex[0]:.2f} median {med:.2f} max {ex[-1]:.2f}"
+            f"  ({'plausible' if lo < med < hi else 'IMPLAUSIBLE - check units'})"
+        )
 
     print(f"\n=== motion over {args.seconds:.0f}s ===")
     first = {p.id: p.get_transform().location for p in proxies}
@@ -533,8 +607,10 @@ def main() -> int:
     print(f"  deregistered   : {gone}   (LOD churn and the proxy cap both cause this)")
     if speeds:
         speeds.sort()
-        print(f"  km/h           : min {speeds[0]:.0f} median {speeds[len(speeds)//2]:.0f} "
-              f"max {speeds[-1]:.0f}")
+        print(
+            f"  km/h           : min {speeds[0]:.0f} median {speeds[len(speeds) // 2]:.0f} "
+            f"max {speeds[-1]:.0f}"
+        )
 
     ok = moved > 0
     if args.test_yielding and ok:
@@ -548,14 +624,18 @@ def main() -> int:
 
         yield_ok = False
         for attempt in range(8):
-            live_vehs = [a for a in world.get_actors() if a.type_id.startswith("vehicle.mass.")]
+            live_vehs = [
+                a for a in world.get_actors() if a.type_id.startswith("vehicle.mass.")
+            ]
             best = None
             for mv in live_vehs:
                 v = mv.get_velocity()
                 spd_kmh = 3.6 * math.hypot(v.x, v.y, v.z)
                 if spd_kmh < 12.0:
                     continue
-                wp = cmap.get_waypoint(mv.get_transform().location, project_to_road=True)
+                wp = cmap.get_waypoint(
+                    mv.get_transform().location, project_to_road=True
+                )
                 if wp is None or wp.is_junction:
                     continue
                 gap_m = spawn_gap_m(spd_kmh / 3.6)
@@ -563,14 +643,18 @@ def main() -> int:
                     continue
                 # Unobstructed approach: no other Mass vehicle between the car
                 # and the hero, or the car would follow that one instead.
-                path = [w for d in range(4, int(gap_m), 4) for w in wp.next(float(d))[:1]]
+                path = [
+                    w for d in range(4, int(gap_m), 4) for w in wp.next(float(d))[:1]
+                ]
                 ahead = wp.next(gap_m)
                 if not ahead or ahead[0].is_junction:
                     continue
                 # Ensure no other actor is already sitting at the target spot
                 tgt = ahead[0].transform
                 tgt.location.z += 0.35
-                others = [a.get_transform().location for a in live_vehs if a.id != mv.id]
+                others = [
+                    a.get_transform().location for a in live_vehs if a.id != mv.id
+                ]
                 clear = all(o.distance(tgt.location) > 9.0 for o in others) and all(
                     o.distance(w.transform.location) > 2.0 for o in others for w in path
                 )
@@ -588,14 +672,18 @@ def main() -> int:
                 time.sleep(1.0)
                 continue
             try:
-                hero.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
+                hero.apply_control(
+                    carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True)
+                )
                 min_gap = float("inf")
                 min_spd = init_spd
                 t_end = time.time() + 15.0
                 while time.time() < t_end:
                     time.sleep(0.25)
                     if not target_mv.is_alive:
-                        print("  approaching Mass vehicle left the proxy set (LOD churn or proxy cap)")
+                        print(
+                            "  approaching Mass vehicle left the proxy set (LOD churn or proxy cap)"
+                        )
                         break
                     h_loc = hero.get_transform().location
                     m_loc = target_mv.get_transform().location
@@ -605,20 +693,28 @@ def main() -> int:
                     min_gap = min(min_gap, gap)
                     if gap < 24.0:
                         min_spd = min(min_spd, spd)
-                print(f"  approaching Mass vehicle initial speed : {init_spd:.1f} km/h, "
-                      f"hero parked {spawn_tf.location.distance(m_start):.0f} m ahead")
+                print(
+                    f"  approaching Mass vehicle initial speed : {init_spd:.1f} km/h, "
+                    f"hero parked {spawn_tf.location.distance(m_start):.0f} m ahead"
+                )
                 print(f"  minimum speed behind CARLA hero        : {min_spd:.1f} km/h")
-                print(f"  closest centre-to-centre gap           : {min_gap:.2f} m (> 3.5 m = no overlap)")
-                yield_ok = (min_spd <= max(5.0, 0.25 * init_spd) and min_gap > 3.5)
+                print(
+                    f"  closest centre-to-centre gap           : {min_gap:.2f} m (> 3.5 m = no overlap)"
+                )
+                yield_ok = min_spd <= max(5.0, 0.25 * init_spd) and min_gap > 3.5
                 if yield_ok:
                     break
             finally:
                 hero.destroy()
-        print(f"  two-way yielding: {'PASS' if yield_ok else 'INCONCLUSIVE (no unobstructed approach lane sampled)'}")
+        print(
+            f"  two-way yielding: {'PASS' if yield_ok else 'INCONCLUSIVE (no unobstructed approach lane sampled)'}"
+        )
 
     control_ok = True
     if args.test_control and ok:
-        control_ok = test_control(world, args.control_count, args.host, args.port, args.handovers)
+        control_ok = test_control(
+            world, args.control_count, args.host, args.port, args.handovers
+        )
         print(f"\ncontrol: {'PASS' if control_ok else 'FAIL'}")
 
     collision_ok = True
@@ -626,13 +722,21 @@ def main() -> int:
         collision_ok = test_collision(world)
         print(f"\ncollision stand-in: {'PASS' if collision_ok else 'FAIL'}")
 
-    print(f"\n{'PASS' if ok else 'FAIL'} - "
-          f"{'proxies track live Mass entities' if ok else 'no proxy moved; they may be frozen'}")
-    print("\nNote: proxy ids are >= 0x80000000 until a call hands them over; proxies center on")
-    print("role_name='hero' when present (or the spectator; carla.MassBridge.FollowHero).")
+    print(
+        f"\n{'PASS' if ok else 'FAIL'} - "
+        f"{'proxies track live Mass entities' if ok else 'no proxy moved; they may be frozen'}"
+    )
+    print(
+        "\nNote: proxy ids are >= 0x80000000 until a call hands them over; proxies center on"
+    )
+    print(
+        "role_name='hero' when present (or the spectator; carla.MassBridge.FollowHero)."
+    )
     print("Yielding is two-way: with the CARLA 1.0 ALSM dormant-actor patch, Traffic")
     print("Manager yields to Mass proxies, and carla.MassBridge.RightOfWay (default 1)")
-    print("makes MassTraffic yield to CARLA vehicles and walkers along each Mass car's path.")
+    print(
+        "makes MassTraffic yield to CARLA vehicles and walkers along each Mass car's path."
+    )
     return 0 if ok and control_ok and collision_ok else 1
 
 

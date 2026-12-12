@@ -325,7 +325,8 @@ def run_scenario(carla, client, world, name, args):
                             # the car every second, carrying its speed.
                             if (
                                 math.dist((loc.x, loc.y), centre) > RESET_RADIUS_M
-                                and math.dist((loc.x, loc.y), (st.x, st.y)) > RESET_TRAVEL_M
+                                and math.dist((loc.x, loc.y), (st.x, st.y))
+                                > RESET_TRAVEL_M
                             ):
                                 v.set_transform(starts[v.id])
                                 v.set_target_velocity(carla.Vector3D())

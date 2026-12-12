@@ -47,7 +47,8 @@ def collect(world, sensor, n_frames, timeout=10.0, budget=90.0):
     of reporting it.
     """
     import time as _t
-    q: "queue.Queue" = queue.Queue()
+
+    q: queue.Queue = queue.Queue()
     sensor.listen(q.put)
     got = []
     deadline = _t.time() + budget
@@ -91,9 +92,11 @@ def describe(name, dists):
     dists.sort()
     n = len(dists)
     beyond5 = sum(1 for d in dists if d > 5.0) / n
-    print(f"  {name:<26} {n:>8,} points   "
-          f"min {dists[0]:5.1f}  median {dists[n // 2]:6.1f}  max {dists[-1]:7.1f} m   "
-          f"{beyond5 * 100:5.1f}% beyond 5 m")
+    print(
+        f"  {name:<26} {n:>8,} points   "
+        f"min {dists[0]:5.1f}  median {dists[n // 2]:6.1f}  max {dists[-1]:7.1f} m   "
+        f"{beyond5 * 100:5.1f}% beyond 5 m"
+    )
     return beyond5 > 0 and dists[-1] - dists[0] >= 1.0
 
 
@@ -120,9 +123,12 @@ def main() -> int:
     ok = {}
     try:
         # Hero: 3 km streaming ring instead of 200 m.
-        vbp = [b for b in bl.filter("vehicle.*")
-               if b.has_attribute("number_of_wheels")
-               and int(b.get_attribute("number_of_wheels")) == 4][0]
+        vbp = [
+            b
+            for b in bl.filter("vehicle.*")
+            if b.has_attribute("number_of_wheels")
+            and int(b.get_attribute("number_of_wheels")) == 4
+        ][0]
         if vbp.has_attribute("role_name"):
             vbp.set_attribute("role_name", "hero")
         ego = None
@@ -131,8 +137,10 @@ def main() -> int:
             if ego is not None:
                 break
         if ego is None:
-            print("ego could not spawn at any of the first 20 spawn points",
-                  file=sys.stderr)
+            print(
+                "ego could not spawn at any of the first 20 spawn points",
+                file=sys.stderr,
+            )
             return 1
         spawned.append(ego)
         print(f"ego: {ego.type_id} at ({sp.location.x:.0f}, {sp.location.y:.0f})")
@@ -153,7 +161,8 @@ def main() -> int:
         # THE control: unparented, 10 m up. Nothing of the ego can be hit, so any
         # point at all proves world geometry now blocks SensorTrace.
         free_tf = carla.Transform(
-            carla.Location(sp.location.x, sp.location.y, sp.location.z + 10.0))
+            carla.Location(sp.location.x, sp.location.y, sp.location.z + 10.0)
+        )
         free = world.spawn_actor(lbp, free_tf)
         spawned.append(free)
         fd, ftags, fids = lidar_stats(collect(world, free, 12))
@@ -163,8 +172,9 @@ def main() -> int:
             print(f"    distinct object ids: {len(fids)}")
 
         # Attached, to confirm the ego-ignore actually suppresses self-hits.
-        att = world.spawn_actor(lbp, carla.Transform(carla.Location(z=2.4)),
-                                attach_to=ego)
+        att = world.spawn_actor(
+            lbp, carla.Transform(carla.Location(z=2.4)), attach_to=ego
+        )
         spawned.append(att)
         ad, _, aids = lidar_stats(collect(world, att, 12))
         ego_hit = ego.id in aids
@@ -191,7 +201,9 @@ def main() -> int:
         print("\n=== URayTracer (ground_projection / cast_ray) ===")
         probe = carla.Location(sp.location.x, sp.location.y, sp.location.z + 30.0)
         gp = world.ground_projection(probe, 100.0)
-        print(f"  ground_projection          {'None -- FAIL' if gp is None else gp.location}")
+        print(
+            f"  ground_projection          {'None -- FAIL' if gp is None else gp.location}"
+        )
         ok["ground_projection"] = gp is not None
 
         # Trace through a road waypoint away from the ego. A horizontal ray
@@ -204,8 +216,10 @@ def main() -> int:
             a = carla.Location(road.x, road.y, road.z + 4.0)
             b = carla.Location(road.x, road.y, road.z - 4.0)
             hits = world.cast_ray(a, b)
-            print(f"  cast_ray through roadway  {len(hits):>8,} hits at "
-                  f"({road.x:.1f}, {road.y:.1f}, {road.z:.1f})")
+            print(
+                f"  cast_ray through roadway  {len(hits):>8,} hits at "
+                f"({road.x:.1f}, {road.y:.1f}, {road.z:.1f})"
+            )
             ok["cast_ray"] = bool(hits)
         else:
             print("  could not locate a road waypoint away from the ego")
@@ -214,17 +228,23 @@ def main() -> int:
         cbp = bl.find("sensor.camera.semantic_segmentation")
         cbp.set_attribute("image_size_x", "400")
         cbp.set_attribute("image_size_y", "300")
-        cam = world.spawn_actor(cbp, carla.Transform(
-            carla.Location(sp.location.x, sp.location.y, sp.location.z + 8.0),
-            carla.Rotation(pitch=-20.0)))
+        cam = world.spawn_actor(
+            cbp,
+            carla.Transform(
+                carla.Location(sp.location.x, sp.location.y, sp.location.z + 8.0),
+                carla.Rotation(pitch=-20.0),
+            ),
+        )
         spawned.append(cam)
         imgs = collect(world, cam, 25)
         if imgs and imgs[-1].raw_data:
             raw = bytes(imgs[-1].raw_data)
-            r = raw[2::4]                      # BGRA -> R channel holds the label
+            r = raw[2::4]  # BGRA -> R channel holds the label
             hist = collections.Counter(r)
             over = sum(v for k, v in hist.items() if k > 29) / len(r)
-            print(f"  distinct label values      {len(hist):>8}   (valid range is 0..29)")
+            print(
+                f"  distinct label values      {len(hist):>8}   (valid range is 0..29)"
+            )
             print(f"  pixels with R > 29         {over * 100:>7.2f}%   (was 8.7-100%)")
             print(f"  top labels: {dict(hist.most_common(6))}")
             labeled = sum(1 <= label <= 29 for label in hist)

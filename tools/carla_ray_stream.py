@@ -44,7 +44,9 @@ def far_targets(
 
 def hits_road(hits: list[tuple[str, float]], road_z: float) -> bool:
     """Whether any (label, z) hit is road surface within ROAD_TOL_M of the road."""
-    return any(label in ROAD_LABELS and abs(z - road_z) < ROAD_TOL_M for label, z in hits)
+    return any(
+        label in ROAD_LABELS and abs(z - road_z) < ROAD_TOL_M for label, z in hits
+    )
 
 
 def selftest() -> int:
@@ -124,7 +126,9 @@ def main() -> int:
                 f"  RayAutoStream {mode}: ({x:7.0f}, {y:7.0f}) {math.dist((x, y, z), (spec.x, spec.y, spec.z)):5.0f} m away: "
                 f"{len(hits):2d} hits, first {first}, road z {z:.1f}, {dt:5.2f} s {'ROAD' if road else 'MISS'}"
             )
-        print(f"RayAutoStream {mode}: {ok}/{len(targets)} rays hit the road surface (Roads or RoadLines)")
+        print(
+            f"RayAutoStream {mode}: {ok}/{len(targets)} rays hit the road surface (Roads or RoadLines)"
+        )
         failed = mode == 1 and ok < len(targets)
     return 1 if failed else 0
 

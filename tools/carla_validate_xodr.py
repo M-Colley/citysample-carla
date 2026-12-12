@@ -29,9 +29,11 @@ import time
 try:
     import carla
 except ImportError:
-    print("carla module not installed. Use the venv:\n"
-          "  python tools/carla_validate_xodr.py <file.xodr>",
-          file=sys.stderr)
+    print(
+        "carla module not installed. Use the venv:\n"
+        "  python tools/carla_validate_xodr.py <file.xodr>",
+        file=sys.stderr,
+    )
     raise SystemExit(2)
 
 
@@ -49,8 +51,9 @@ def read_xodr(path: str) -> str:
     raise ValueError(f"{path} does not look like OpenDRIVE in any known encoding")
 
 
-def route_reach(cmap, spawns, walks: int = 200, metres: float = 500.0,
-                step: float = 5.0) -> list[float]:
+def route_reach(
+    cmap, spawns, walks: int = 200, metres: float = 500.0, step: float = 5.0
+) -> list[float]:
     """How far random drives along waypoint.next() get from random spawn points.
 
     Pure topology - no physics, no traffic manager. Counting segments and spawn
@@ -74,7 +77,9 @@ def route_reach(cmap, spawns, walks: int = 200, metres: float = 500.0,
     return out
 
 
-def offline_topology(xodr_text: str, step: float = 2.0, border_m: float = 100.0) -> dict:
+def offline_topology(
+    xodr_text: str, step: float = 2.0, border_m: float = 100.0
+) -> dict:
     """Server-free topology census of an OpenDRIVE text via ``carla.Map``.
 
     Builds the map in memory and walks every ``generate_waypoints(step)``
@@ -101,8 +106,11 @@ def offline_topology(xodr_text: str, step: float = 2.0, border_m: float = 100.0)
       the converse).
     """
     cmap = carla.Map("offline", xodr_text)
-    wps = [w for w in cmap.generate_waypoints(step)
-           if w.lane_type == carla.LaneType.Driving]
+    wps = [
+        w
+        for w in cmap.generate_waypoints(step)
+        if w.lane_type == carla.LaneType.Driving
+    ]
     xs = [w.transform.location.x for w in wps] or [0.0]
     ys = [w.transform.location.y for w in wps] or [0.0]
     x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
@@ -111,8 +119,12 @@ def offline_topology(xodr_text: str, step: float = 2.0, border_m: float = 100.0)
         return (w.road_id, w.section_id, w.lane_id)
 
     def near_border(loc):
-        return (loc.x < x0 + border_m or loc.x > x1 - border_m
-                or loc.y < y0 + border_m or loc.y > y1 - border_m)
+        return (
+            loc.x < x0 + border_m
+            or loc.x > x1 - border_m
+            or loc.y < y0 + border_m
+            or loc.y > y1 - border_m
+        )
 
     lanes, dead, entered, junctions_seen, junctions_hit = set(), {}, set(), set(), set()
     reached: set = set()
@@ -145,8 +157,10 @@ def offline_topology(xodr_text: str, step: float = 2.0, border_m: float = 100.0)
             lc_right += 1
         elif lc == "Both":
             lc_both += 1
-        for nb, back, allowed in ((w.get_right_lane(), "get_left_lane", lc in ("Right", "Both")),
-                                  (w.get_left_lane(), "get_right_lane", lc in ("Left", "Both"))):
+        for nb, back, allowed in (
+            (w.get_right_lane(), "get_left_lane", lc in ("Right", "Both")),
+            (w.get_left_lane(), "get_right_lane", lc in ("Left", "Both")),
+        ):
             if nb is not None and nb.lane_type == carla.LaneType.Driving:
                 r = getattr(nb, back)()
                 if r is None or lane_key(r) != key:
@@ -165,8 +179,9 @@ def offline_topology(xodr_text: str, step: float = 2.0, border_m: float = 100.0)
         "unreachable_lanes": len(unreachable),
         "unreachable_lanes_interior": len(unreachable_interior),
         "reached_by_lane_change": len((reached_lc - reached) & lanes),
-        "unreachable_locations": [(first_wp[k][1].x, first_wp[k][1].y)
-                                  for k in unreachable_interior],
+        "unreachable_locations": [
+            (first_wp[k][1].x, first_wp[k][1].y) for k in unreachable_interior
+        ],
         "junction_lanes_entered": len(entered),
         "junctions_entered": len(junctions_hit),
         "junctions_total": len(junctions_seen),
@@ -181,17 +196,32 @@ def offline_topology(xodr_text: str, step: float = 2.0, border_m: float = 100.0)
 
 def offline_report(label: str, topo: dict) -> None:
     print(f"{label}:")
-    for k in ("waypoints", "lanes", "dead_ends", "dead_ends_interior",
-              "unreachable_lanes", "unreachable_lanes_interior", "reached_by_lane_change",
-              "junction_lanes_entered", "junctions_entered", "junctions_total",
-              "lane_change_wps", "lane_change_both", "neighbour_asymmetric"):
+    for k in (
+        "waypoints",
+        "lanes",
+        "dead_ends",
+        "dead_ends_interior",
+        "unreachable_lanes",
+        "unreachable_lanes_interior",
+        "reached_by_lane_change",
+        "junction_lanes_entered",
+        "junctions_entered",
+        "junctions_total",
+        "lane_change_wps",
+        "lane_change_both",
+        "neighbour_asymmetric",
+    ):
         print(f"  {k:<24}: {topo[k]:,}")
     reach = sorted(route_reach(topo["_map"], topo["_starts"], walks=400))
     far = sum(1 for d in reach if d >= 500.0)
-    print(f"  {'route_reach_500m':<24}: {far}/{len(reach)} (median {reach[len(reach) // 2]:.0f} m)")
+    print(
+        f"  {'route_reach_500m':<24}: {far}/{len(reach)} (median {reach[len(reach) // 2]:.0f} m)"
+    )
 
 
-def new_dead_ends(base: dict, new: dict, tol: float = 10.0) -> list[tuple[float, float]]:
+def new_dead_ends(
+    base: dict, new: dict, tol: float = 10.0
+) -> list[tuple[float, float]]:
     """Interior dead ends of `new` with no baseline dead end within `tol` metres."""
     cell = tol
     grid: dict[tuple[int, int], list[tuple[float, float]]] = {}
@@ -200,9 +230,12 @@ def new_dead_ends(base: dict, new: dict, tol: float = 10.0) -> list[tuple[float,
     out = []
     for x, y in new["dead_end_locations"]:
         cx, cy = int(x // cell), int(y // cell)
-        if not any(math.hypot(x - bx, y - by) <= tol
-                   for dx in (-1, 0, 1) for dy in (-1, 0, 1)
-                   for bx, by in grid.get((cx + dx, cy + dy), ())):
+        if not any(
+            math.hypot(x - bx, y - by) <= tol
+            for dx in (-1, 0, 1)
+            for dy in (-1, 0, 1)
+            for bx, by in grid.get((cx + dx, cy + dy), ())
+        ):
             out.append((x, y))
     return out
 
@@ -216,7 +249,11 @@ def new_dead_ends(base: dict, new: dict, tol: float = 10.0) -> list[tuple[float,
 # on a step multiple stays in that lane, and the census would miss the link.
 _W, _L = 3.5, 50.7
 _MARK = '<roadMark sOffset="{s}" type="{t}" weight="standard" color="standard" laneChange="{c}"/>'
-_CENTRE = '<center><lane id="0" type="none" level="false">' + _MARK.format(s=0.0, t="solid", c="none") + "</lane></center>"
+_CENTRE = (
+    '<center><lane id="0" type="none" level="false">'
+    + _MARK.format(s=0.0, t="solid", c="none")
+    + "</lane></center>"
+)
 SELFTEST_XODR = f"""<?xml version="1.0" standalone="yes"?>
 <OpenDRIVE><header revMajor="1" revMinor="4" name="selftest"/>
   <road name="A" length="49.3" id="1" junction="-1">
@@ -236,7 +273,7 @@ SELFTEST_XODR = f"""<?xml version="1.0" standalone="yes"?>
           <width sOffset="0.0" a="{_W}" b="0.0" c="0.0" d="0.0"/>
           {_MARK.format(s=0.0, t="broken", c="none")}{_MARK.format(s=28.75, t="broken", c="both")}</lane>
         <lane id="-2" type="driving" level="false"><link><successor id="-2"/></link>
-          <width sOffset="0.0" a="0.0" b="0.0" c="{3 * _W / _L ** 2!r}" d="{-2 * _W / _L ** 3!r}"/>
+          <width sOffset="0.0" a="0.0" b="0.0" c="{3 * _W / _L**2!r}" d="{-2 * _W / _L**3!r}"/>
           {_MARK.format(s=0.0, t="solid", c="none")}</lane>
       </right></laneSection>
       <laneSection s="{_L}">{_CENTRE}<right>
@@ -257,14 +294,22 @@ def selftest() -> int:
     pocket, start = (2, 0, -2), (1, 0, -1)
     topo = offline_topology(SELFTEST_XODR)
     if pocket in topo["_unreachable"]:
-        fails.append(f"opening pocket lane {pocket} is reached by a permitted lane change "
-                     "but reported unreachable")
+        fails.append(
+            f"opening pocket lane {pocket} is reached by a permitted lane change "
+            "but reported unreachable"
+        )
     if topo["reached_by_lane_change"] != 1:
-        fails.append(f"reached_by_lane_change {topo['reached_by_lane_change']}, expected 1")
+        fails.append(
+            f"reached_by_lane_change {topo['reached_by_lane_change']}, expected 1"
+        )
     if start not in topo["_unreachable"]:
-        fails.append(f"road 1 lane -1 has no predecessor and must be unreachable: "
-                     f"{sorted(topo['_unreachable'])}")
-    closed = offline_topology(SELFTEST_XODR.replace('laneChange="both"', 'laneChange="none"'))
+        fails.append(
+            f"road 1 lane -1 has no predecessor and must be unreachable: "
+            f"{sorted(topo['_unreachable'])}"
+        )
+    closed = offline_topology(
+        SELFTEST_XODR.replace('laneChange="both"', 'laneChange="none"')
+    )
     if pocket not in closed["_unreachable"]:
         fails.append(f"with every lane change forbidden, {pocket} must be unreachable")
     if fails:
@@ -272,30 +317,49 @@ def selftest() -> int:
         for f in fails:
             print("  -", f)
         return 1
-    print("selftest passed - opening pocket lane reached by its permitted lane change, "
-          "and unreachable without it")
+    print(
+        "selftest passed - opening pocket lane reached by its permitted lane change, "
+        "and unreachable without it"
+    )
     return 0
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("xodr", nargs="?")
-    ap.add_argument("--selftest", action="store_true",
-                    help="offline check of the reachability census (needs the carla module, "
-                         "no server)")
-    ap.add_argument("--offline", action="store_true",
-                    help="no server: build carla.Map in memory and print a topology census "
-                         "(dead ends, junction entries, lane-change waypoints)")
-    ap.add_argument("--baseline", help="with --offline: a second .xodr to compare against; "
-                                       "prints interior dead ends that exist only in `xodr`")
+    ap.add_argument(
+        "--selftest",
+        action="store_true",
+        help="offline check of the reachability census (needs the carla module, "
+        "no server)",
+    )
+    ap.add_argument(
+        "--offline",
+        action="store_true",
+        help="no server: build carla.Map in memory and print a topology census "
+        "(dead ends, junction entries, lane-change waypoints)",
+    )
+    ap.add_argument(
+        "--baseline",
+        help="with --offline: a second .xodr to compare against; "
+        "prints interior dead ends that exist only in `xodr`",
+    )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=2000)
     ap.add_argument("--vehicles", type=int, default=20)
     ap.add_argument("--ticks", type=int, default=150)
-    ap.add_argument("--no-osm-mode", dest="osm_mode", action="store_false",
-                    help="disable the traffic manager dead-end mitigation")
-    ap.add_argument("--timeout", type=float, default=180.0,
-                    help="client timeout; generating a large world is slow")
+    ap.add_argument(
+        "--no-osm-mode",
+        dest="osm_mode",
+        action="store_false",
+        help="disable the traffic manager dead-end mitigation",
+    )
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=180.0,
+        help="client timeout; generating a large world is slow",
+    )
     args = ap.parse_args()
     if args.selftest:
         return selftest()
@@ -315,12 +379,14 @@ def main() -> int:
                 print(f"  ({x:.1f}, {y:.1f})")
             return 1 if fresh else 0
         return 0
-    print(f"OpenDRIVE: {args.xodr}  ({len(xodr)/1e6:.1f} MB of XML)")
+    print(f"OpenDRIVE: {args.xodr}  ({len(xodr) / 1e6:.1f} MB of XML)")
 
     client = carla.Client(args.host, args.port)
     client.set_timeout(args.timeout)
-    print(f"CARLA server: {client.get_server_version()}  "
-          f"(client {client.get_client_version()})")
+    print(
+        f"CARLA server: {client.get_server_version()}  "
+        f"(client {client.get_client_version()})"
+    )
 
     # Mesh generation parameters. wall_height=0 keeps the invisible boundary
     # walls off so the city reads as open road rather than a bobsleigh run.
@@ -336,7 +402,7 @@ def main() -> int:
     print("\ngenerating world from OpenDRIVE (this takes a while for a city)...")
     t0 = time.time()
     world = client.generate_opendrive_world(xodr, params)
-    print(f"  world generated in {time.time()-t0:.1f}s")
+    print(f"  world generated in {time.time() - t0:.1f}s")
 
     cmap = world.get_map()
     print(f"  map name: {cmap.name}")
@@ -357,20 +423,27 @@ def main() -> int:
     print(f"  spawn points      : {len(spawns):,}")
 
     if not spawns:
-        print("\nNo spawn points. CARLA parsed the file but found no drivable "
-              "lanes - the network is geometrically present but not routable.",
-              file=sys.stderr)
+        print(
+            "\nNo spawn points. CARLA parsed the file but found no drivable "
+            "lanes - the network is geometrically present but not routable.",
+            file=sys.stderr,
+        )
         return 1
 
     reach = sorted(route_reach(cmap, spawns))
     far = sum(1 for d in reach if d >= 500.0)
-    print(f"  route reach       : {far}/{len(reach)} random drives went 500 m "
-          f"(median {reach[len(reach) // 2]:.0f} m)")
+    print(
+        f"  route reach       : {far}/{len(reach)} random drives went 500 m "
+        f"(median {reach[len(reach) // 2]:.0f} m)"
+    )
     junctions_ok = entries > 0 or not junction_wps
     if not junctions_ok:
-        print("\nNo lane leads into any junction. Check that no <junction id> is "
-              "also a <road id>: CARLA ignores elementType and treats such a link "
-              "as a road link.", file=sys.stderr)
+        print(
+            "\nNo lane leads into any junction. Check that no <junction id> is "
+            "also a <road id>: CARLA ignores elementType and treats such a link "
+            "as a road link.",
+            file=sys.stderr,
+        )
 
     # --- test 1: can a vehicle physically drive the roads? ----------------
     # Done first and without the traffic manager, because the TM is the fragile
@@ -388,7 +461,6 @@ def main() -> int:
     world.apply_settings(settings)
     tm = None
     try:
-
         bp_lib = world.get_blueprint_library()
         probe_bp = bp_lib.filter("vehicle.tesla.model3")[0]
         probe = None
@@ -411,8 +483,10 @@ def main() -> int:
             print(f"  straight-line travel in 6.0 s: {p1.distance(p0):.1f} m")
             wp = cmap.get_waypoint(p1, project_to_road=True)
             if wp:
-                print(f"  still on a lane: road {wp.road_id} lane {wp.lane_id} "
-                      f"({wp.lane_type}), {wp.transform.location.distance(p1):.2f} m off centre")
+                print(
+                    f"  still on a lane: road {wp.road_id} lane {wp.lane_id} "
+                    f"({wp.lane_type}), {wp.transform.location.distance(p1):.2f} m off centre"
+                )
             probe.destroy()
 
         # --- test 2: will the traffic manager route on it? --------------------
@@ -426,14 +500,17 @@ def main() -> int:
             tm.set_osm_mode(True)
             print("\n  traffic manager: OSM mode ON (despawn at dead ends)")
 
-        car_bps = [b for b in bp_lib.filter("vehicle.*")
-                   if b.has_attribute("number_of_wheels")
-                   and int(b.get_attribute("number_of_wheels")) == 4]
+        car_bps = [
+            b
+            for b in bp_lib.filter("vehicle.*")
+            if b.has_attribute("number_of_wheels")
+            and int(b.get_attribute("number_of_wheels")) == 4
+        ]
 
         random.seed(0)
         random.shuffle(spawns)
         actors = []
-        for sp in spawns[:args.vehicles]:
+        for sp in spawns[: args.vehicles]:
             v = world.try_spawn_actor(random.choice(car_bps), sp)
             if v:
                 v.set_autopilot(True, tm.get_port())
@@ -442,7 +519,10 @@ def main() -> int:
         print(f"  spawned {len(actors)} vehicles on autopilot")
 
         if not actors:
-            print("  nothing spawned - spawn points exist but are unusable.", file=sys.stderr)
+            print(
+                "  nothing spawned - spawn points exist but are unusable.",
+                file=sys.stderr,
+            )
             return 1
 
         # Measure SPEED, not displacement. CARLA reuses actor ids after a despawn,
@@ -480,8 +560,10 @@ def main() -> int:
         print(f"    moving        : {moving}/{alive}")
         if speeds:
             speeds_sorted = sorted(speeds)
-            print(f"    speed km/h    : min {min(speeds):.0f}  "
-                  f"median {speeds_sorted[len(speeds)//2]:.0f}  max {max(speeds):.0f}")
+            print(
+                f"    speed km/h    : min {min(speeds):.0f}  "
+                f"median {speeds_sorted[len(speeds) // 2]:.0f}  max {max(speeds):.0f}"
+            )
         if limit is not None:
             print(f"    speed limit   : {limit:.0f} km/h")
 
@@ -513,9 +595,13 @@ def main() -> int:
     # junctions cannot be entered at all. The topology check above is what
     # catches that.
     ok = alive >= len(actors) * 0.6 and moving >= max(1, alive // 2) and junctions_ok
-    verdict = ('routes vehicles on the extracted network' if ok
-               else 'cannot enter any junction' if not junctions_ok
-               else 'could not drive most vehicles')
+    verdict = (
+        "routes vehicles on the extracted network"
+        if ok
+        else "cannot enter any junction"
+        if not junctions_ok
+        else "could not drive most vehicles"
+    )
     print(f"\nVERDICT: {'PASS' if ok else 'FAIL'} - the network {verdict}")
     return 0 if ok else 1
 

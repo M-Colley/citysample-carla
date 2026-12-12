@@ -57,15 +57,21 @@ except ImportError:
 # panel is the only way to make them legible after a platform re-encodes the
 # video at its own bitrate.
 PANEL_W, PANEL_H = 640, 360
-LIGHT_COLOUR = {"Red": (220, 60, 60), "Yellow": (230, 200, 70),
-                "Green": (90, 200, 110), "Off": (150, 150, 150),
-                "Unknown": (150, 150, 150), "-": (150, 150, 150)}
+LIGHT_COLOUR = {
+    "Red": (220, 60, 60),
+    "Yellow": (230, 200, 70),
+    "Green": (90, 200, 110),
+    "Off": (150, 150, 150),
+    "Unknown": (150, 150, 150),
+    "-": (150, 150, 150),
+}
 
 
 def to_bgra(image) -> np.ndarray:
     """A carla.Image's raw_data as an (H, W, 4) uint8 view."""
     return np.frombuffer(image.raw_data, dtype=np.uint8).reshape(
-        (image.height, image.width, 4))
+        (image.height, image.width, 4)
+    )
 
 
 def rgb_of(image, converter=None) -> np.ndarray:
@@ -136,8 +142,9 @@ def has_parallel_lane(carla_map, wp) -> bool:
     rx, ry = -fwd.y, fwd.x
     for side in (-3.6, 3.6):
         probe = carla.Location(loc.x + rx * side, loc.y + ry * side, loc.z)
-        cand = carla_map.get_waypoint(probe, project_to_road=True,
-                                      lane_type=carla.LaneType.Driving)
+        cand = carla_map.get_waypoint(
+            probe, project_to_road=True, lane_type=carla.LaneType.Driving
+        )
         if cand is None or cand.id == cur.id or cand.road_id == cur.road_id:
             continue
         if cand.transform.location.distance(probe) <= 2.0:
@@ -177,7 +184,9 @@ class RouteDriver:
     network, so if the car drives, the OpenDRIVE is right.
     """
 
-    def __init__(self, vehicle, carla_map, world=None, step=2.0, lookahead=6.0, target_kmh=28.0):
+    def __init__(
+        self, vehicle, carla_map, world=None, step=2.0, lookahead=6.0, target_kmh=28.0
+    ):
         self.v = vehicle
         self.map = carla_map
         self.world = world
@@ -190,10 +199,16 @@ class RouteDriver:
 
     def _extend(self, n):
         import random
-        wp = (self.route[-1] if self.route
-              else self.map.get_waypoint(self.v.get_location(),
-                                         project_to_road=True,
-                                         lane_type=carla.LaneType.Driving))
+
+        wp = (
+            self.route[-1]
+            if self.route
+            else self.map.get_waypoint(
+                self.v.get_location(),
+                project_to_road=True,
+                lane_type=carla.LaneType.Driving,
+            )
+        )
         for _ in range(n):
             if wp is None:
                 break
@@ -205,8 +220,10 @@ class RouteDriver:
             else:
                 # Prefer branches that do not terminate at a map-edge dead end
                 # and lead onto multi-lane avenues with passing room.
-                scored = [(branch_reach(c, 300.0), has_parallel_lane(self.map, c), c)
-                          for c in nxt]
+                scored = [
+                    (branch_reach(c, 300.0), has_parallel_lane(self.map, c), c)
+                    for c in nxt
+                ]
                 best = max(s for s, _, _ in scored)
                 viable = [(m, c) for s, m, c in scored if s >= max(100.0, best - 20.0)]
                 multi = [c for m, c in viable if m]
@@ -222,9 +239,11 @@ class RouteDriver:
             probe = carla.Location(
                 loc.x + fwd.x * 9.0 + right_x * side,
                 loc.y + fwd.y * 9.0 + right_y * side,
-                loc.z)
-            cand = self.map.get_waypoint(probe, project_to_road=True,
-                                         lane_type=carla.LaneType.Driving)
+                loc.z,
+            )
+            cand = self.map.get_waypoint(
+                probe, project_to_road=True, lane_type=carla.LaneType.Driving
+            )
             if cand is None or cand.transform.location.distance(probe) > 2.2:
                 continue
             cfwd = cand.transform.get_forward_vector()
@@ -233,7 +252,10 @@ class RouteDriver:
             if branch_reach(cand, 200.0) < 150.0:
                 continue
             cloc = cand.transform.location
-            if any(o.id != self.v.id and o.get_location().distance(cloc) < 6.0 for o in others):
+            if any(
+                o.id != self.v.id and o.get_location().distance(cloc) < 6.0
+                for o in others
+            ):
                 continue
             self.route = [cand]
             self._extend(80)
@@ -243,7 +265,10 @@ class RouteDriver:
     def tick(self):
         loc = self.v.get_location()
         # Drop waypoints already passed, then aim at one `lookahead` ahead.
-        while self.route and self.route[0].transform.location.distance(loc) < self.lookahead:
+        while (
+            self.route
+            and self.route[0].transform.location.distance(loc) < self.lookahead
+        ):
             self.route.pop(0)
         if len(self.route) < 20:
             self._extend(60)
@@ -264,7 +289,7 @@ class RouteDriver:
         steer = max(-1.0, min(1.0, math.atan2(cross, dot) * 1.6))
 
         vel = self.v.get_velocity()
-        kmh = 3.6 * math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+        kmh = 3.6 * math.sqrt(vel.x**2 + vel.y**2 + vel.z**2)
         # Ease off in corners, or it understeers wide at every junction.
         want = self.target * (1.0 - 0.55 * min(1.0, abs(steer)))
 
@@ -305,8 +330,9 @@ class RouteDriver:
         else:
             throttle = 0.0 if kmh > want else min(0.75, 0.25 + (want - kmh) * 0.05)
             brake = 0.35 if kmh > want + 6.0 else 0.0
-        self.v.apply_control(carla.VehicleControl(
-            throttle=throttle, steer=steer, brake=brake))
+        self.v.apply_control(
+            carla.VehicleControl(throttle=throttle, steer=steer, brake=brake)
+        )
 
 
 def ego_light_state(ego) -> str:
@@ -316,7 +342,11 @@ def ego_light_state(ego) -> str:
         tl = ego.get_traffic_light()
         # At a STOP sign this is the stop-sign subsystem's hidden helper, a
         # carla.TrafficSign without a state.
-        return str(tl.get_state()).split(".")[-1] if isinstance(tl, carla.TrafficLight) else "-"
+        return (
+            str(tl.get_state()).split(".")[-1]
+            if isinstance(tl, carla.TrafficLight)
+            else "-"
+        )
     except RuntimeError:
         return "-"
 
@@ -334,27 +364,56 @@ def main() -> int:
     ap.add_argument("--fps", type=int, default=20)
     ap.add_argument("--vehicles", type=int, default=60)
     ap.add_argument("--walkers", type=int, default=40)
-    ap.add_argument("--kmh", type=float, default=28.0,
-                    help="target speed for the ego's route follower")
-    ap.add_argument("--panel-width", type=int, default=PANEL_W,
-                    help=f"width of one of the four panels (default {PANEL_W}); "
-                         f"the frame is 2x this wide. 960 gives a 1920-wide "
-                         f"frame, which survives re-encoding better")
-    ap.add_argument("--settle", type=float, default=30.0,
-                    help="seconds of streaming before recording starts; the "
-                         "world is unlabelled and half-loaded before this")
-    ap.add_argument("--no-fix-sun", dest="fix_sun", action="store_false",
-                    help="leave the weather alone; by default CARLA's own sun "
-                         "is put below the horizon so it does not double up "
-                         "with the one City Sample already has")
-    ap.add_argument("--seed", type=int, default=7,
-                    help="PRNG seed for choosing the ego spawn point (default 7)")
-    ap.add_argument("--gif", action="store_true",
-                    help="also write a smaller .gif next to the .mp4")
-    ap.add_argument("--gif-start", type=float, default=0.0,
-                    help="start offset in seconds for --gif (default 0)")
-    ap.add_argument("--gif-seconds", type=float, default=22.0,
-                    help="max duration in seconds for --gif so README loops stay under GitHub's 10 MB inline cap (default 22)")
+    ap.add_argument(
+        "--kmh",
+        type=float,
+        default=28.0,
+        help="target speed for the ego's route follower",
+    )
+    ap.add_argument(
+        "--panel-width",
+        type=int,
+        default=PANEL_W,
+        help=f"width of one of the four panels (default {PANEL_W}); "
+        f"the frame is 2x this wide. 960 gives a 1920-wide "
+        f"frame, which survives re-encoding better",
+    )
+    ap.add_argument(
+        "--settle",
+        type=float,
+        default=30.0,
+        help="seconds of streaming before recording starts; the "
+        "world is unlabelled and half-loaded before this",
+    )
+    ap.add_argument(
+        "--no-fix-sun",
+        dest="fix_sun",
+        action="store_false",
+        help="leave the weather alone; by default CARLA's own sun "
+        "is put below the horizon so it does not double up "
+        "with the one City Sample already has",
+    )
+    ap.add_argument(
+        "--seed",
+        type=int,
+        default=7,
+        help="PRNG seed for choosing the ego spawn point (default 7)",
+    )
+    ap.add_argument(
+        "--gif", action="store_true", help="also write a smaller .gif next to the .mp4"
+    )
+    ap.add_argument(
+        "--gif-start",
+        type=float,
+        default=0.0,
+        help="start offset in seconds for --gif (default 0)",
+    )
+    ap.add_argument(
+        "--gif-seconds",
+        type=float,
+        default=22.0,
+        help="max duration in seconds for --gif so README loops stay under GitHub's 10 MB inline cap (default 22)",
+    )
     args = ap.parse_args()
 
     # Set before anything reads them: the panel helpers and the LiDAR
@@ -402,10 +461,16 @@ def main() -> int:
         # bl.filter("vehicle.*")[0] is a Sprinter van, which fills two thirds
         # of a chase camera. Prefer something low.
         import random
+
         random.seed(args.seed)  # same shot every time, for A/B comparisons
         ego_bp = None
-        for want in ("vehicle.tesla.model3", "vehicle.audi.a2", "vehicle.nissan.micra",
-                     "vehicle.bmw.grandtourer", "vehicle.dodge.charger"):
+        for want in (
+            "vehicle.tesla.model3",
+            "vehicle.audi.a2",
+            "vehicle.nissan.micra",
+            "vehicle.bmw.grandtourer",
+            "vehicle.dodge.charger",
+        ):
             found = bl.filter(want)
             if found:
                 ego_bp = found[0]
@@ -421,11 +486,14 @@ def main() -> int:
         shuffled = random.sample(spawns, len(spawns))
         for require_multi in (True, False):
             for sp in shuffled:
-                start_wp = cmap.get_waypoint(sp.location, project_to_road=True,
-                                             lane_type=carla.LaneType.Driving)
+                start_wp = cmap.get_waypoint(
+                    sp.location, project_to_road=True, lane_type=carla.LaneType.Driving
+                )
                 if start_wp is not None and branch_reach(start_wp, 350.0) < 300.0:
                     continue
-                if require_multi and (start_wp is None or not has_parallel_lane(cmap, start_wp)):
+                if require_multi and (
+                    start_wp is None or not has_parallel_lane(cmap, start_wp)
+                ):
                     continue
                 ego = world.try_spawn_actor(ego_bp, sp)
                 if ego:
@@ -445,9 +513,11 @@ def main() -> int:
         # pile-up in the first second - the recording then opens on a jam, with
         # a flipped car in shot. The city is already full of Epic's Mass traffic
         # anyway; these are the ones CARLA controls.
-        far = [sp for sp in spawns
-               if ego_spawn is None
-               or sp.location.distance(ego_spawn.location) > 120.0]
+        far = [
+            sp
+            for sp in spawns
+            if ego_spawn is None or sp.location.distance(ego_spawn.location) > 120.0
+        ]
         for sp in random.sample(far, min(args.vehicles, len(far))):
             v = world.try_spawn_actor(random.choice(veh_bps), sp)
             if v:
@@ -462,8 +532,7 @@ def main() -> int:
             loc = world.get_random_location_from_navigation()
             if loc is None:
                 break
-            w = world.try_spawn_actor(random.choice(walker_bps),
-                                      carla.Transform(loc))
+            w = world.try_spawn_actor(random.choice(walker_bps), carla.Transform(loc))
             if w:
                 walkers.append(w)
         for w in walkers:
@@ -496,8 +565,9 @@ def main() -> int:
                 pass
 
         # --- sensors -----------------------------------------------------
-        cam_tf = carla.Transform(carla.Location(x=-6.5, z=3.1),
-                                 carla.Rotation(pitch=-13.0))
+        cam_tf = carla.Transform(
+            carla.Location(x=-6.5, z=3.1), carla.Rotation(pitch=-13.0)
+        )
 
         def camera(kind):
             bp = bl.find(f"sensor.camera.{kind}")
@@ -512,14 +582,20 @@ def main() -> int:
         dep = camera("depth")
 
         lidar_bp = bl.find("sensor.lidar.ray_cast")
-        for k, v in (("range", "60"), ("rotation_frequency", str(args.fps)),
-                     ("points_per_second", "560000"), ("channels", "64"),
-                     ("upper_fov", "10"), ("lower_fov", "-25"),
-                     ("sensor_tick", str(1.0 / args.fps))):
+        for k, v in (
+            ("range", "60"),
+            ("rotation_frequency", str(args.fps)),
+            ("points_per_second", "560000"),
+            ("channels", "64"),
+            ("upper_fov", "10"),
+            ("lower_fov", "-25"),
+            ("sensor_tick", str(1.0 / args.fps)),
+        ):
             if lidar_bp.has_attribute(k):
                 lidar_bp.set_attribute(k, v)
         lid = world.spawn_actor(
-            lidar_bp, carla.Transform(carla.Location(z=2.4)), attach_to=ego)
+            lidar_bp, carla.Transform(carla.Location(z=2.4)), attach_to=ego
+        )
 
         sensors = [rgb, seg, dep, lid]
         queues = {s.id: queue.Queue() for s in sensors}
@@ -537,10 +613,13 @@ def main() -> int:
                 # the very first tick - otherwise the settle loads the world
                 # around wherever the spectator happens to be instead.
                 tf = ego.get_transform()
-                spectator.set_transform(carla.Transform(
-                    tf.location + carla.Location(z=4.0),
-                    carla.Rotation(pitch=-14.0, yaw=tf.rotation.yaw)))
-            for q in queues.values():          # drain, do not accumulate
+                spectator.set_transform(
+                    carla.Transform(
+                        tf.location + carla.Location(z=4.0),
+                        carla.Rotation(pitch=-14.0, yaw=tf.rotation.yaw),
+                    )
+                )
+            for q in queues.values():  # drain, do not accumulate
                 while not q.empty():
                     q.get_nowait()
         if not ego.is_alive:
@@ -556,14 +635,35 @@ def main() -> int:
         size = (PANEL_W * 2, PANEL_H * 2 + 34)
         ffmpeg_log = open(os.path.join(tmpdir, "ffmpeg.log"), "w+b")
         encoder = subprocess.Popen(
-            ["ffmpeg", "-y", "-loglevel", "error",
-             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{size[0]}x{size[1]}",
-             "-framerate", str(args.fps), "-i", "-",
-             # yuv420p + even dimensions, or the file plays nowhere.
-             "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
-             args.output],
-            stdin=subprocess.PIPE, stderr=ffmpeg_log)
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgb24",
+                "-s",
+                f"{size[0]}x{size[1]}",
+                "-framerate",
+                str(args.fps),
+                "-i",
+                "-",
+                # yuv420p + even dimensions, or the file plays nowhere.
+                "-vf",
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-crf",
+                "20",
+                args.output,
+            ],
+            stdin=subprocess.PIPE,
+            stderr=ffmpeg_log,
+        )
         total = int(args.seconds * args.fps)
         print(f"recording {total} frames at {args.fps} fps -> {args.output}")
         written = 0
@@ -583,35 +683,44 @@ def main() -> int:
             driver.tick()
             tf = ego.get_transform()
             fwd = tf.get_forward_vector()
-            spectator.set_transform(carla.Transform(
-                tf.location + carla.Location(x=-8.0 * fwd.x, y=-8.0 * fwd.y, z=4.0),
-                carla.Rotation(pitch=-14.0, yaw=tf.rotation.yaw)))
+            spectator.set_transform(
+                carla.Transform(
+                    tf.location + carla.Location(x=-8.0 * fwd.x, y=-8.0 * fwd.y, z=4.0),
+                    carla.Rotation(pitch=-14.0, yaw=tf.rotation.yaw),
+                )
+            )
 
             try:
                 # Every sensor has sensor_tick == the world step, so each tick
                 # yields one frame from each. Take the ones stamped with THIS
                 # tick so the four panels are the same instant.
-                f_rgb, f_seg, f_dep, f_lid = (take(queues[s.id], frame)
-                                              for s in (rgb, seg, dep, lid))
+                f_rgb, f_seg, f_dep, f_lid = (
+                    take(queues[s.id], frame) for s in (rgb, seg, dep, lid)
+                )
             except queue.Empty:
                 print(f"  frame {n}: a sensor did not deliver, stopping early")
                 break
 
             panels = [
                 label_panel(rgb_of(f_rgb), "sensor.camera.rgb"),
-                label_panel(rgb_of(f_seg, carla.ColorConverter.CityScapesPalette),
-                            "sensor.camera.semantic_segmentation"),
-                label_panel(rgb_of(f_dep, carla.ColorConverter.LogarithmicDepth),
-                            "sensor.camera.depth"),
-                label_panel(lidar_topdown(f_lid),
-                            "sensor.lidar.ray_cast  (top down, 60 m)"),
+                label_panel(
+                    rgb_of(f_seg, carla.ColorConverter.CityScapesPalette),
+                    "sensor.camera.semantic_segmentation",
+                ),
+                label_panel(
+                    rgb_of(f_dep, carla.ColorConverter.LogarithmicDepth),
+                    "sensor.camera.depth",
+                ),
+                label_panel(
+                    lidar_topdown(f_lid), "sensor.lidar.ray_cast  (top down, 60 m)"
+                ),
             ]
             sheet = Image.new("RGB", size, (12, 12, 14))
             for i, p in enumerate(panels):
                 sheet.paste(p, ((i % 2) * PANEL_W, (i // 2) * PANEL_H))
 
             vel = ego.get_velocity()
-            kmh = 3.6 * math.sqrt(vel.x ** 2 + vel.y ** 2 + vel.z ** 2)
+            kmh = 3.6 * math.sqrt(vel.x**2 + vel.y**2 + vel.z**2)
             light = ego_light_state(ego)
             loc = ego.get_location()
             # Count from the world, not from our own spawn lists: the traffic
@@ -620,10 +729,16 @@ def main() -> int:
             # which we never spawned at all.
             if n % 5 == 0:
                 snap = world.get_actors()
-                near_v = sum(1 for v in snap.filter("vehicle.*")
-                             if v.get_location().distance(loc) < 80.0)
-                near_w = sum(1 for w in snap.filter("walker.*")
-                             if w.get_location().distance(loc) < 80.0)
+                near_v = sum(
+                    1
+                    for v in snap.filter("vehicle.*")
+                    if v.get_location().distance(loc) < 80.0
+                )
+                near_w = sum(
+                    1
+                    for w in snap.filter("walker.*")
+                    if w.get_location().distance(loc) < 80.0
+                )
 
             d = ImageDraw.Draw(sheet)
             y = PANEL_H * 2 + 9
@@ -631,14 +746,19 @@ def main() -> int:
             # not automatically what is on screen. With the Mass bridge on,
             # Epic's traffic AND crowd are both mirrored in, so these track the
             # city; with it off they count only what this script spawned.
-            d.text((10, y),
-                   f"Epic City Sample  served by CARLA {server_version}   "
-                   f"{kmh:5.1f} km/h   "
-                   f"get_actors() within 80 m: {near_v:3d} vehicles, "
-                   f"{near_w:3d} walkers   frame {n + 1}/{total}",
-                   fill=(210, 210, 215))
-            d.text((sheet.width - 150, y), f"traffic light: {light}",
-                   fill=LIGHT_COLOUR.get(light, (150, 150, 150)))
+            d.text(
+                (10, y),
+                f"Epic City Sample  served by CARLA {server_version}   "
+                f"{kmh:5.1f} km/h   "
+                f"get_actors() within 80 m: {near_v:3d} vehicles, "
+                f"{near_w:3d} walkers   frame {n + 1}/{total}",
+                fill=(210, 210, 215),
+            )
+            d.text(
+                (sheet.width - 150, y),
+                f"traffic light: {light}",
+                fill=LIGHT_COLOUR.get(light, (150, 150, 150)),
+            )
 
             try:
                 encoder.stdin.write(sheet.tobytes())
@@ -663,10 +783,14 @@ def main() -> int:
             return 1
         if rc != 0:
             ffmpeg_log.seek(0)
-            print("ffmpeg failed:\n" + ffmpeg_log.read().decode(errors="replace")[-2000:])
+            print(
+                "ffmpeg failed:\n" + ffmpeg_log.read().decode(errors="replace")[-2000:]
+            )
             return 1
-        print(f"  {written} frames, {args.output}  "
-              f"{os.path.getsize(args.output) / 1e6:.1f} MB")
+        print(
+            f"  {written} frames, {args.output}  "
+            f"{os.path.getsize(args.output) / 1e6:.1f} MB"
+        )
 
         if args.gif:
             gif = os.path.splitext(args.output)[0] + ".gif"
@@ -680,14 +804,38 @@ def main() -> int:
                 trim += ["-ss", f"{args.gif_start:.2f}"]
             if args.gif_seconds > 0 and args.seconds > args.gif_seconds:
                 trim += ["-t", f"{args.gif_seconds:.2f}"]
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
-                            *trim, "-i", args.output, "-vf",
-                            "fps=10,scale=800:-1:flags=lanczos,palettegen",
-                            pal], check=True)
-            subprocess.run(["ffmpeg", "-y", "-loglevel", "error",
-                            *trim, "-i", args.output, "-i", pal, "-lavfi",
-                            "fps=10,scale=800:-1:flags=lanczos[x];[x][1:v]paletteuse",
-                            gif], check=True)
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    *trim,
+                    "-i",
+                    args.output,
+                    "-vf",
+                    "fps=10,scale=800:-1:flags=lanczos,palettegen",
+                    pal,
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    *trim,
+                    "-i",
+                    args.output,
+                    "-i",
+                    pal,
+                    "-lavfi",
+                    "fps=10,scale=800:-1:flags=lanczos[x];[x][1:v]paletteuse",
+                    gif,
+                ],
+                check=True,
+            )
             print(f"  {gif}  {os.path.getsize(gif) / 1e6:.1f} MB")
         return 0
     finally:
@@ -701,7 +849,7 @@ def main() -> int:
             except (OSError, subprocess.TimeoutExpired):
                 encoder.kill()
         if ffmpeg_log is not None:
-            ffmpeg_log.close()          # an open file would pin tmpdir on Windows
+            ffmpeg_log.close()  # an open file would pin tmpdir on Windows
         for s in sensors:
             try:
                 s.stop()
@@ -730,9 +878,16 @@ def main() -> int:
             pass
         try:
             client.apply_batch_sync(
-                [carla.command.DestroyActor(a)
-                 for a in sensors + controllers + walkers + vehicles
-                 + ([ego] if ego else [])], True)
+                [
+                    carla.command.DestroyActor(a)
+                    for a in sensors
+                    + controllers
+                    + walkers
+                    + vehicles
+                    + ([ego] if ego else [])
+                ],
+                True,
+            )
         except RuntimeError:
             pass
         shutil.rmtree(tmpdir, ignore_errors=True)
