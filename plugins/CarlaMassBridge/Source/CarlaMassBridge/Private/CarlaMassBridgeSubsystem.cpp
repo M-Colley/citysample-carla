@@ -6,8 +6,10 @@
 #include "CarlaMassBridgeSubsystem.h"
 
 #include "CarlaCitySampleLog.h"
+#include "CarlaMassRecycle.h"
 
 #include "Carla/Actor/ActorData.h"
+#include "Carla/Actor/ActorDefinition.h"
 #include "Carla/Actor/ActorDescription.h"
 #include "Carla/Actor/ActorInfo.h"
 #include "Carla/Actor/ActorRegistry.h"
@@ -18,9 +20,14 @@
 #include "Carla/Util/BoundingBox.h"
 
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/PrimitiveComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "GameFramework/Character.h"
+#include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/Pawn.h"
 #include "HAL/IConsoleManager.h"
 
@@ -47,6 +54,19 @@ namespace
            "vehicle when present, falling back to the spectator pawn.\n"
            "  0: always follow spectator\n"
            "  1: follow hero vehicle if spawned, else spectator (default)"),
+      ECVF_Default);
+
+  static TAutoConsoleVariable<int32> CVarCarlaMassBridgeProxyControl(
+      TEXT("carla.MassBridge.ProxyControl"),
+      2,
+      TEXT("What CARLA clients may do with Mass proxies (vehicle.mass.* and "
+           "walker.mass.* actors in world.get_actors()).\n"
+           "  0: read-only. destroy() answers an error, control calls have no effect\n"
+           "  1: destroy() recycles the Mass vehicle or removes the pedestrian\n"
+           "  2: as 1, and the first call that changes a proxy (apply_control, "
+           "set_autopilot, set_target_velocity, ...) replaces it by a stock CARLA "
+           "vehicle or walker with the same actor id and role_name=mass_handover "
+           "(default)"),
       ECVF_Default);
 
   static TAutoConsoleVariable<int32> CVarCarlaExportObstaclesToMass(
@@ -172,11 +192,436 @@ namespace
     Description.UId = 0u;
     return Description;
   }
+
+  FString DefinitionAttribute(const FActorDefinition &Definition, const TCHAR *Name)
+  {
+    for (const FActorAttribute &Attribute : Definition.Attributes)
+    {
+      if (Attribute.Id == Name)
+      {
+        return Attribute.Value;
+      }
+    }
+    return FString();
+  }
+
+  /// "vehicle.mass.bus" -> "bus"; trailers and trucks map to "truck"; anything
+  /// else, including "citysample", maps to "car". Matches base_type of the
+  /// stock CARLA vehicle blueprints.
+  FString StockBaseTypeOfProxy(const FString &ProxyTypeId)
+  {
+    FString Suffix;
+    ProxyTypeId.Split(TEXT("."), nullptr, &Suffix, ESearchCase::IgnoreCase, ESearchDir::FromEnd);
+    if (Suffix == TEXT("bus"))
+    {
+      return TEXT("bus");
+    }
+    if (Suffix == TEXT("truck") || Suffix == TEXT("trailer"))
+    {
+      return TEXT("truck");
+    }
+    if (Suffix == TEXT("van"))
+    {
+      return TEXT("van");
+    }
+    return TEXT("car");
+  }
+
+  /// Half extents (length, width) in cm of a stock vehicle blueprint, from the
+  /// skeletal mesh on its class default object. Zero when the blueprint adds
+  /// its mesh through a construction script and the CDO has none.
+  FVector2D StockVehicleHalfExtents(const FActorDefinition &Definition,
+                                    TMap<FString, FVector2D> &Cache)
+  {
+    if (const FVector2D *Cached = Cache.Find(Definition.Id))
+    {
+      return *Cached;
+    }
+    FVector2D Result(0.0, 0.0);
+    if (UClass *Class = Definition.Class.Get())
+    {
+      if (const AActor *CDO = Class->GetDefaultObject<AActor>())
+      {
+        TInlineComponentArray<USkeletalMeshComponent *> Meshes;
+        CDO->GetComponents(Meshes);
+        for (const USkeletalMeshComponent *Mesh : Meshes)
+        {
+          if (const USkeletalMesh *Asset = Mesh->GetSkeletalMeshAsset())
+          {
+            const FVector Ext = Asset->GetBounds().BoxExtent;
+            const double Length = FMath::Max(Ext.X, Ext.Y);
+            if (Length > Result.X)
+            {
+              Result = FVector2D(Length, FMath::Min(Ext.X, Ext.Y));
+            }
+          }
+        }
+      }
+    }
+    Cache.Add(Definition.Id, Result);
+    return Result;
+  }
+
+  /// Stock blueprint to stand in for a proxy. Vehicles: same base_type as the
+  /// proxy (car, van, truck, bus), four or more wheels, no special_type, and
+  /// the bounding box closest to the proxy box; blueprints without a measurable
+  /// mesh score as a typical vehicle of that base_type. Walkers: an adult
+  /// pedestrian chosen by id. Ties and walkers rotate with @a Seed.
+  const FActorDefinition *PickHandoverDefinition(
+      const TArray<FActorDefinition> &Definitions,
+      bool bWalker,
+      const FString &ProxyTypeId,
+      const FBoundingBox &ProxyBox,
+      uint32 Seed,
+      TMap<FString, FVector2D> &ExtentCache)
+  {
+    TArray<const FActorDefinition *> Candidates;
+    FString BaseType = bWalker ? FString() : StockBaseTypeOfProxy(ProxyTypeId);
+
+    const auto Collect = [&](const FString &WantedType, bool bStrict)
+    {
+      for (const FActorDefinition &Definition : Definitions)
+      {
+        if (Definition.Class.Get() == nullptr)
+        {
+          continue;
+        }
+        if (bWalker)
+        {
+          if (!Definition.Id.StartsWith(TEXT("walker.pedestrian.")))
+          {
+            continue;
+          }
+          if (bStrict && !DefinitionAttribute(Definition, TEXT("age")).Equals(TEXT("adult"), ESearchCase::IgnoreCase))
+          {
+            continue;
+          }
+          Candidates.Add(&Definition);
+          continue;
+        }
+        if (!Definition.Id.StartsWith(TEXT("vehicle.")) ||
+            !DefinitionAttribute(Definition, TEXT("base_type")).Equals(WantedType, ESearchCase::IgnoreCase))
+        {
+          continue;
+        }
+        const FString Wheels = DefinitionAttribute(Definition, TEXT("number_of_wheels"));
+        if (!Wheels.IsEmpty() && FCString::Atoi(*Wheels) < 4)
+        {
+          continue;
+        }
+        if (bStrict && !DefinitionAttribute(Definition, TEXT("special_type")).IsEmpty())
+        {
+          continue;
+        }
+        Candidates.Add(&Definition);
+      }
+    };
+
+    Collect(BaseType, true);
+    if (Candidates.IsEmpty())
+    {
+      Collect(BaseType, false);
+    }
+    if (Candidates.IsEmpty() && !bWalker && BaseType != TEXT("car"))
+    {
+      BaseType = TEXT("car");
+      Collect(BaseType, true);
+    }
+    if (Candidates.IsEmpty())
+    {
+      return nullptr;
+    }
+    if (bWalker)
+    {
+      return Candidates[Seed % Candidates.Num()];
+    }
+
+    FVector2D Typical(230.0, 95.0);
+    if (BaseType == TEXT("van"))
+    {
+      Typical = FVector2D(280.0, 100.0);
+    }
+    else if (BaseType == TEXT("truck"))
+    {
+      Typical = FVector2D(450.0, 125.0);
+    }
+    else if (BaseType == TEXT("bus"))
+    {
+      Typical = FVector2D(600.0, 130.0);
+    }
+    const FVector2D Target(FMath::Max(ProxyBox.Extent.X, ProxyBox.Extent.Y),
+                           FMath::Min(ProxyBox.Extent.X, ProxyBox.Extent.Y));
+
+    const FActorDefinition *Best = nullptr;
+    double BestScore = TNumericLimits<double>::Max();
+    const int32 Num = Candidates.Num();
+    for (int32 k = 0; k < Num; ++k)
+    {
+      const FActorDefinition *Candidate = Candidates[(static_cast<int32>(Seed % Num) + k) % Num];
+      FVector2D Ext = StockVehicleHalfExtents(*Candidate, ExtentCache);
+      if (Ext.X <= 0.0)
+      {
+        Ext = Typical;
+      }
+      const double Score = FMath::Abs(Ext.X - Target.X) + FMath::Abs(Ext.Y - Target.Y);
+      if (Score < BestScore)
+      {
+        BestScore = Score;
+        Best = Candidate;
+      }
+    }
+    return Best;
+  }
 }
 
 UCarlaEpisode *UCarlaMassBridgeSubsystem::GetEpisode() const
 {
     return UCarlaStatics::GetCurrentEpisode(GetWorld());
+}
+
+void UCarlaMassBridgeSubsystem::BindProxyHandler()
+{
+    UCarlaEpisode *Episode = GetEpisode();
+    if (Episode == BoundEpisode.Get())
+    {
+        return;
+    }
+    UnbindProxyHandler();
+    if (Episode != nullptr)
+    {
+        Episode->ExternalProxyHandler =
+            [this](FCarlaActor::IdType ActorId, EProxyRequest Request)
+            {
+                return HandleProxyRequest(ActorId, Request);
+            };
+        BoundEpisode = Episode;
+    }
+}
+
+void UCarlaMassBridgeSubsystem::UnbindProxyHandler()
+{
+    if (UCarlaEpisode *Bound = BoundEpisode.Get())
+    {
+        Bound->ExternalProxyHandler = nullptr;
+    }
+    BoundEpisode.Reset();
+}
+
+bool UCarlaMassBridgeSubsystem::HandleProxyRequest(uint32 ActorId, EProxyRequest Request)
+{
+    UCarlaEpisode *Episode = GetEpisode();
+    if (Episode == nullptr)
+    {
+        return false;
+    }
+    const int32 Mode = CVarCarlaMassBridgeProxyControl.GetValueOnGameThread();
+    switch (Request)
+    {
+    case EProxyRequest::Destroy:
+    {
+        if (Mode < 1)
+        {
+            UE_LOG(LogCarlaCitySample, Log,
+                   TEXT("CarlaMassBridge: destroy of proxy %u refused (carla.MassBridge.ProxyControl 0)"),
+                   ActorId);
+            return false;
+        }
+        const FCarlaActor *Proxy = Episode->FindCarlaActor(ActorId);
+        if (Proxy == nullptr || Proxy->GetActor() != nullptr)
+        {
+            return false;
+        }
+        if (const FMassEntityHandle *Entity = ActorIdToEntity.Find(ActorId))
+        {
+            RemoveMassEntity(*Entity, Proxy->GetActorType() == FCarlaActor::ActorType::Walker);
+        }
+        ForgetProxy(*Episode, ActorId);
+        return true;
+    }
+    case EProxyRequest::TakeControl:
+        return Mode >= 2 && HandOver(ActorId);
+    }
+    return false;
+}
+
+void UCarlaMassBridgeSubsystem::RemoveMassEntity(FMassEntityHandle Entity, bool bWalker)
+{
+    UWorld *World = GetWorld();
+    UMassEntitySubsystem *EntitySubsystem =
+        World != nullptr ? World->GetSubsystem<UMassEntitySubsystem>() : nullptr;
+    if (EntitySubsystem == nullptr)
+    {
+        return;
+    }
+    FMassEntityManager &EntityManager = EntitySubsystem->GetMutableEntityManager();
+    if (EntityManager.IsProcessing())
+    {
+        PendingRemovals.Add(FPendingRemoval{Entity, bWalker});
+        return;
+    }
+    if (!EntityManager.IsEntityActive(Entity))
+    {
+        return;
+    }
+    if (bWalker)
+    {
+        CarlaMassRecycle::ReleaseVisualNow(EntityManager, Entity, World);
+        EntityManager.DestroyEntity(Entity);
+    }
+    else
+    {
+        CarlaMassRecycle::RecycleTrafficVehicleNow(EntityManager, Entity, World);
+    }
+}
+
+bool UCarlaMassBridgeSubsystem::MakeHandoverDescription(
+    const UCarlaEpisode &Episode, const FCarlaActor &Proxy, FActorDescription &OutDescription)
+{
+    const FActorInfo *Info = Proxy.GetActorInfo();
+    if (Info == nullptr)
+    {
+        return false;
+    }
+    const bool bWalker = (Proxy.GetActorType() == FCarlaActor::ActorType::Walker);
+    const FActorDefinition *Definition = PickHandoverDefinition(
+        Episode.GetActorDefinitions(), bWalker, Info->Description.Id,
+        Info->BoundingBox, Proxy.GetActorId(), BlueprintExtentCache);
+    if (Definition == nullptr)
+    {
+        return false;
+    }
+
+    // What a client sends when it spawns the blueprint with its default values.
+    OutDescription = FActorDescription();
+    OutDescription.UId = Definition->UId;
+    OutDescription.Id = Definition->Id;
+    OutDescription.Class = Definition->Class;
+    for (const FActorVariation &Variation : Definition->Variations)
+    {
+        if (Variation.RecommendedValues.IsEmpty())
+        {
+            continue;
+        }
+        FActorAttribute Attribute;
+        Attribute.Id = Variation.Id;
+        Attribute.Type = Variation.Type;
+        Attribute.Value = Variation.RecommendedValues[0];
+        OutDescription.Variations.Add(Variation.Id, Attribute);
+    }
+    for (const FActorAttribute &Attribute : Definition->Attributes)
+    {
+        OutDescription.Variations.Add(Attribute.Id, Attribute);
+    }
+    FActorAttribute Role;
+    Role.Id = TEXT("role_name");
+    Role.Type = EActorAttributeType::String;
+    Role.Value = TEXT("mass_handover");
+    OutDescription.Variations.Add(Role.Id, Role);
+    return true;
+}
+
+bool UCarlaMassBridgeSubsystem::HandOver(uint32 ActorId)
+{
+    UCarlaEpisode *Episode = GetEpisode();
+    UWorld *World = GetWorld();
+    const FMassEntityHandle *EntityPtr = ActorIdToEntity.Find(ActorId);
+    UMassEntitySubsystem *EntitySubsystem =
+        World != nullptr ? World->GetSubsystem<UMassEntitySubsystem>() : nullptr;
+    if (Episode == nullptr || EntityPtr == nullptr || EntitySubsystem == nullptr)
+    {
+        return false;
+    }
+    const FMassEntityHandle Entity = *EntityPtr;
+    FMassEntityManager &EntityManager = EntitySubsystem->GetMutableEntityManager();
+    if (EntityManager.IsProcessing() || !EntityManager.IsEntityActive(Entity))
+    {
+        UE_LOG(LogCarlaCitySample, Warning,
+               TEXT("CarlaMassBridge: cannot hand over proxy %u: Mass entity is not available"),
+               ActorId);
+        return false;
+    }
+
+    FCarlaActor *Proxy = Episode->FindCarlaActor(ActorId);
+    const FActorData *Data = (Proxy != nullptr) ? Proxy->GetActorData() : nullptr;
+    if (Proxy == nullptr || Data == nullptr || !Proxy->IsDormant() || Proxy->GetActor() != nullptr)
+    {
+        return false;
+    }
+    const bool bWalker = (Proxy->GetActorType() == FCarlaActor::ActorType::Walker);
+
+    FActorDescription Description;
+    if (!MakeHandoverDescription(*Episode, *Proxy, Description))
+    {
+        UE_LOG(LogCarlaCitySample, Error,
+               TEXT("CarlaMassBridge: no stock blueprint found to replace proxy %u"), ActorId);
+        return false;
+    }
+
+    // Read everything needed from the proxy now: the registry replaces the entry.
+    FTransform SpawnTransform(Data->Rotation, Data->Location.ToFVector());
+    // Vehicles: ground clearance for the wheels. Walkers: capsule half height,
+    // since a walker actor sits at the capsule center.
+    SpawnTransform.AddToTranslation(FVector(0.0, 0.0, bWalker ? 100.0 : 30.0));
+    const FVector Velocity = Data->Velocity;
+    const FString StockId = Description.Id;
+
+    // The Mass visual actor occupies the same place and would block the spawn.
+    CarlaMassRecycle::ReleaseVisualNow(EntityManager, Entity, World);
+
+    const TPair<EActorSpawnResultStatus, FCarlaActor *> Result =
+        Episode->SpawnActorWithInfo(SpawnTransform, Description, ActorId);
+    FCarlaActor *Spawned = Result.Value;
+    if (Result.Key != EActorSpawnResultStatus::Success || Spawned == nullptr)
+    {
+        UE_LOG(LogCarlaCitySample, Warning,
+               TEXT("CarlaMassBridge: hand over of proxy %u as '%s' failed (spawn status %d)"),
+               ActorId, *StockId, static_cast<int32>(Result.Key));
+        // A refused walker spawn destroys the entry; drop what we still map.
+        if (Episode->FindCarlaActor(ActorId) == nullptr)
+        {
+            ForgetProxy(*Episode, ActorId);
+        }
+        return false;
+    }
+    if (Spawned->GetActorId() != ActorId)
+    {
+        UE_LOG(LogCarlaCitySample, Error,
+               TEXT("CarlaMassBridge: hand over of proxy %u got id %u; destroying the new actor"),
+               ActorId, Spawned->GetActorId());
+        const uint32 WrongId = Spawned->GetActorId();
+        if (AActor *Stray = Spawned->GetActor())
+        {
+            Stray->Destroy();
+        }
+        Episode->GetActorRegistry().Deregister(WrongId);
+        return false;
+    }
+
+    if (AActor *NewActor = Spawned->GetActor())
+    {
+        if (ACharacter *Character = Cast<ACharacter>(NewActor))
+        {
+            if (UCharacterMovementComponent *Movement = Character->GetCharacterMovement())
+            {
+                Movement->Velocity = Velocity;
+            }
+        }
+        else if (UPrimitiveComponent *Root = Cast<UPrimitiveComponent>(NewActor->GetRootComponent()))
+        {
+            Root->SetPhysicsLinearVelocity(Velocity);
+        }
+    }
+
+    // Unmap before the entity goes: EndFrame deregisters every mapped proxy
+    // whose entity was not seen, and the id now belongs to the real actor.
+    ActorIdToEntity.Remove(ActorId);
+    EntityToActorId.Remove(Entity);
+    EntityMotion.Remove(Entity);
+    RemoveMassEntity(Entity, bWalker);
+
+    UE_LOG(LogCarlaCitySample, Log,
+           TEXT("CarlaMassBridge: proxy %u handed over to '%s'"), ActorId, *StockId);
+    return true;
 }
 
 UCarlaMassBridgeSubsystem::FCachedMeshShape UCarlaMassBridgeSubsystem::ResolveEntityShape(
@@ -374,14 +819,16 @@ FVector UCarlaMassBridgeSubsystem::GetObserverLocation() const
 void UCarlaMassBridgeSubsystem::BeginFrame()
 {
     SeenThisFrame.Reset();
+    BindProxyHandler();
 
     if (!bWarnedAboutTrafficManager)
     {
         bWarnedAboutTrafficManager = true;
         UE_LOG(LogCarlaCitySample, Log,
                TEXT("CarlaMassBridge: ENABLED. Mass entities appear in "
-                    "world.get_actors() as dormant, READ-ONLY proxies centered "
-                    "on the hero vehicle (or spectator)."));
+                    "world.get_actors() as actorless proxies centered on the "
+                    "hero vehicle (or spectator). carla.MassBridge.ProxyControl "
+                    "decides whether clients can destroy or control them."));
     }
 }
 
@@ -403,9 +850,23 @@ void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
 
     if (Existing != nullptr)
     {
-        CarlaActor = Episode->FindCarlaActor(*Existing);
+        const uint32 ExistingId = *Existing;
+        CarlaActor = Episode->FindCarlaActor(ExistingId);
+        if (CarlaActor != nullptr && CarlaActor->GetActor() != nullptr && !CarlaActor->IsDormant())
+        {
+            // The id now belongs to a real actor (handed over): stop mirroring. A
+            // dormant entry with an actor bound stays a proxy: the actor is a helper,
+            // such as a pedestrian stand-in of UCarlaMassPedestrianCollisionSubsystem.
+            // Treating it as handed over gave the pedestrian a new proxy and left the
+            // old one frozen where the contact happened.
+            ActorIdToEntity.Remove(ExistingId);
+            EntityToActorId.Remove(Entity);
+            EntityMotion.Remove(Entity);
+            return;
+        }
         if (CarlaActor == nullptr)
         {
+            ActorIdToEntity.Remove(ExistingId);
             EntityToActorId.Remove(Entity);
             Existing = nullptr;
         }
@@ -436,6 +897,7 @@ void UCarlaMassBridgeSubsystem::SyncEntity(FMassEntityHandle Entity,
             return;
         }
         EntityToActorId.Add(Entity, CarlaActor->GetActorId());
+        ActorIdToEntity.Add(CarlaActor->GetActorId(), Entity);
     }
 
     if (FActorData *Data = CarlaActor->GetActorData())
@@ -489,10 +951,39 @@ void UCarlaMassBridgeSubsystem::EndFrame()
     {
         if (const uint32 *Id = EntityToActorId.Find(Entity))
         {
-            Episode->GetActorRegistry().Deregister(*Id);
+            // Deregisters only an actorless entry, never a handed-over actor.
+            ForgetProxy(*Episode, *Id);
         }
         EntityToActorId.Remove(Entity);
         EntityMotion.Remove(Entity);
+    }
+}
+
+void UCarlaMassBridgeSubsystem::ForgetProxy(UCarlaEpisode &Episode, uint32 ActorId)
+{
+    FActorRegistry &Registry = Episode.GetActorRegistry();
+    const FCarlaActor *Proxy = Registry.FindCarlaActor(ActorId);
+    // A dormant entry is still a proxy, also while a helper actor is bound to it.
+    if (Proxy != nullptr && (Proxy->GetActor() == nullptr || Proxy->IsDormant()))
+    {
+        // Sleeping children (sensors, walker AI controllers) go with the parent.
+        const TArray<uint32> Children = Proxy->GetChildren();
+        for (const uint32 ChildId : Children)
+        {
+            const FCarlaActor *Child = Registry.FindCarlaActor(ChildId);
+            if (Child != nullptr && Child->GetActor() == nullptr)
+            {
+                Registry.Deregister(ChildId);
+            }
+        }
+        Registry.Deregister(ActorId);
+    }
+    if (const FMassEntityHandle *Entity = ActorIdToEntity.Find(ActorId))
+    {
+        const FMassEntityHandle EntityCopy = *Entity;
+        EntityToActorId.Remove(EntityCopy);
+        EntityMotion.Remove(EntityCopy);
+        ActorIdToEntity.Remove(ActorId);
     }
 }
 
@@ -504,13 +995,16 @@ void UCarlaMassBridgeSubsystem::RemoveAllProxies()
     }
     if (UCarlaEpisode *Episode = GetEpisode())
     {
-        for (const TPair<FMassEntityHandle, uint32> &Pair : EntityToActorId)
+        TArray<uint32> Ids;
+        EntityToActorId.GenerateValueArray(Ids);
+        for (const uint32 Id : Ids)
         {
-            Episode->GetActorRegistry().Deregister(Pair.Value);
+            ForgetProxy(*Episode, Id);
         }
     }
     const int32 Removed = EntityToActorId.Num();
     EntityToActorId.Reset();
+    ActorIdToEntity.Reset();
     EntityMotion.Reset();
     SeenThisFrame.Reset();
     UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaMassBridge: removed %d proxies"), Removed);
@@ -529,6 +1023,17 @@ bool UCarlaMassBridgeSubsystem::IsTickable() const
 
 void UCarlaMassBridgeSubsystem::Tick(float DeltaTime)
 {
+    BindProxyHandler();
+    if (!PendingRemovals.IsEmpty())
+    {
+        // RemoveMassEntity queues again if Mass is still processing.
+        TArray<FPendingRemoval> Work = MoveTemp(PendingRemovals);
+        PendingRemovals.Reset();
+        for (const FPendingRemoval &Removal : Work)
+        {
+            RemoveMassEntity(Removal.Entity, Removal.bWalker);
+        }
+    }
     ApplyMassPopulationToggles();
     SyncCarlaObstaclesToMass();
     TagDynamicMassVisualizers();
@@ -851,6 +1356,8 @@ void UCarlaMassBridgeSubsystem::RemoveAllObstacleEntities()
 
 void UCarlaMassBridgeSubsystem::Deinitialize()
 {
+    UnbindProxyHandler();
+    PendingRemovals.Reset();
     bMassTrafficDisabledApplied = false;
     bMassCrowdDisabledApplied = false;
     AppliedCrowdDensityScale = -1.0f;

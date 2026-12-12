@@ -26,6 +26,12 @@ jobs:
           python tools/xodr_to_recast_obj.py --selftest
           python tools/masstraffic_lights_to_json.py --selftest
           python tools/add_signals_to_xodr.py --selftest
+          python tools/carla_mass_flow.py --selftest
+          python tools/carla_console.py --selftest
+          python tools/carla_sign_census.py --selftest
+          python tools/carla_ray_stream.py --selftest
+          python tools/carla_tick_rate.py --selftest
+          python tools/carla_mass_relink.py --selftest
 
       - name: Run junction-metric --selftest
         run: |

@@ -35,7 +35,16 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=2000)
     ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument(
-        "--traffic", type=int, default=0, help="spawn N cars and check they stop at red"
+        "--traffic",
+        type=int,
+        default=0,
+        help="spawn N cars and check they stop at red and at STOP signs",
+    )
+    ap.add_argument(
+        "--traffic-seconds",
+        type=float,
+        default=25.0,
+        help="how long --traffic samples the cars",
     )
     ap.add_argument(
         "--watch",
@@ -186,17 +195,26 @@ def main() -> int:
         time.sleep(12.0)  # settle: they are still falling at t=0
 
         stopped_at_red = moving_at_green = at_red = 0
-        end = time.time() + 25.0
+        stop_min = {}  # car id -> lowest km/h while held at a STOP sign
+        stop_resumed = set()  # cars that stopped there and drove on
+        end = time.time() + args.traffic_seconds
         while time.time() < end:
             for v in cars:
                 try:
-                    if not v.is_alive or not v.is_at_traffic_light():
-                        continue
-                    tl = v.get_traffic_light()
-                    if tl is None:
+                    if not v.is_alive:
                         continue
                     vel = v.get_velocity()
                     spd = 3.6 * (vel.x**2 + vel.y**2 + vel.z**2) ** 0.5
+                    tl = v.get_traffic_light() if v.is_at_traffic_light() else None
+                    if tl is None:
+                        if spd > 7.2 and stop_min.get(v.id, 99.0) < 1.1:
+                            stop_resumed.add(v.id)
+                        continue
+                    # At a STOP sign this is the stop-sign subsystem's hidden
+                    # helper, a carla.TrafficSign without a state.
+                    if not isinstance(tl, carla.TrafficLight):
+                        stop_min[v.id] = min(stop_min.get(v.id, 99.0), spd)
+                        continue
                     if str(tl.state) == "Red":
                         at_red += 1
                         if spd < 1.0:
@@ -213,6 +231,10 @@ def main() -> int:
             f"{'  (' + str(round(100.0 * stopped_at_red / at_red)) + '%)' if at_red else ''}"
         )
         print(f"  samples of a car moving on GREEN  : {moving_at_green}")
+        stopped_at_stop = sum(1 for s in stop_min.values() if s < 1.1)
+        print(f"  cars held at a STOP sign          : {len(stop_min)}")
+        print(f"    of those, stopped (< 1.1 km/h)  : {stopped_at_stop}")
+        print(f"    stopped, then drove on (> 7.2)  : {len(stop_resumed)}")
         if at_red == 0:
             print(
                 "  no car reached a red light in the sample window - "
@@ -393,7 +415,9 @@ def main() -> int:
                     spd_kmh = 3.6 * (vel.x**2 + vel.y**2 + vel.z**2) ** 0.5
                     wp = cmap.get_waypoint(v.get_location(), project_to_road=True)
 
-                    if at_tl and tl is not None:
+                    # At a STOP sign, tl is the stop-sign subsystem's hidden
+                    # helper, a carla.TrafficSign without a state.
+                    if at_tl and isinstance(tl, carla.TrafficLight):
                         st = str(tl.state)
                         if st == "Red":
                             red_box_ticks += 1

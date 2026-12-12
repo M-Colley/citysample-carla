@@ -15,6 +15,7 @@
 #include "CarlaMassPedestrianCollisionSubsystem.generated.h"
 
 class AActor;
+class UCarlaEpisode;
 
 /// Manages stand-in walker actors, previous-frame vehicle poses, and per-contact
 /// cooldowns so CARLA `sensor.other.collision` sensors fire when a CARLA vehicle
@@ -50,6 +51,10 @@ private:
         bool bOwnedDormantRegistration = false;
         double LastHitTime = 0.0;
     };
+
+    /// Deregister an owned entry, or detach the stand-in from a reused walker
+    /// proxy, then destroy the stand-in.
+    static void ReleaseStandIn(const FStandInEntry &Entry, UCarlaEpisode *Episode);
 
     TMap<FObjectKey, FTransform> PrevVehicleTransforms;
     TMap<TPair<FObjectKey, FMassEntityHandle>, double> RecentContacts;

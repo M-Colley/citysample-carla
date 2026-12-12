@@ -67,17 +67,24 @@ def main() -> int:
     world = client.generate_opendrive_world(
         read_xodr(args.xodr),
         carla.OpendriveGenerationParameters(
-            vertex_distance=2.0, max_road_length=500.0, wall_height=0.0,
-            additional_width=0.6, smooth_junctions=True,
-            enable_mesh_visibility=True))
+            vertex_distance=2.0,
+            max_road_length=500.0,
+            wall_height=0.0,
+            additional_width=0.6,
+            smooth_junctions=True,
+            enable_mesh_visibility=True,
+        ),
+    )
     cmap = world.get_map()
     spawns = cmap.get_spawn_points()
     print(f"  {len(spawns):,} spawn points")
 
     # Daylight, so it is actually visible.
-    world.set_weather(carla.WeatherParameters(
-        cloudiness=20.0, precipitation=0.0, sun_altitude_angle=65.0,
-        fog_density=0.0))
+    world.set_weather(
+        carla.WeatherParameters(
+            cloudiness=20.0, precipitation=0.0, sun_altitude_angle=65.0, fog_density=0.0
+        )
+    )
 
     settings = world.get_settings()
     # Keep the ORIGINAL so teardown restores what was there, rather than
@@ -90,17 +97,20 @@ def main() -> int:
 
     tm = client.get_trafficmanager(8000)
     tm.set_synchronous_mode(True)
-    tm.set_osm_mode(True)          # despawn at map-edge dead ends rather than crash
+    tm.set_osm_mode(True)  # despawn at map-edge dead ends rather than crash
 
     bp_lib = world.get_blueprint_library()
-    car_bps = [b for b in bp_lib.filter("vehicle.*")
-               if b.has_attribute("number_of_wheels")
-               and int(b.get_attribute("number_of_wheels")) == 4]
+    car_bps = [
+        b
+        for b in bp_lib.filter("vehicle.*")
+        if b.has_attribute("number_of_wheels")
+        and int(b.get_attribute("number_of_wheels")) == 4
+    ]
 
     random.seed()
     random.shuffle(spawns)
     actors = []
-    for sp in spawns[:args.vehicles]:
+    for sp in spawns[: args.vehicles]:
         v = world.try_spawn_actor(random.choice(car_bps), sp)
         if v:
             v.set_autopilot(True, tm.get_port())
@@ -114,9 +124,11 @@ def main() -> int:
         ys = [sp.location.y for sp in spawns]
         cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
         height = max(max(xs) - min(xs), max(ys) - min(ys)) * 0.75
-        spectator.set_transform(carla.Transform(
-            carla.Location(x=cx, y=cy, z=height),
-            carla.Rotation(pitch=-90.0)))
+        spectator.set_transform(
+            carla.Transform(
+                carla.Location(x=cx, y=cy, z=height), carla.Rotation(pitch=-90.0)
+            )
+        )
         print(f"  overhead view from {height:.0f} m")
 
     print(f"\nrunning for {args.minutes:.0f} min - Ctrl-C to stop")
@@ -134,9 +146,13 @@ def main() -> int:
                         back = carla.Location(
                             x=tf.location.x - 8.0 * math.cos(yaw),
                             y=tf.location.y - 8.0 * math.sin(yaw),
-                            z=tf.location.z + 3.5)
-                        spectator.set_transform(carla.Transform(
-                            back, carla.Rotation(pitch=-12.0, yaw=tf.rotation.yaw)))
+                            z=tf.location.z + 3.5,
+                        )
+                        spectator.set_transform(
+                            carla.Transform(
+                                back, carla.Rotation(pitch=-12.0, yaw=tf.rotation.yaw)
+                            )
+                        )
                     else:
                         actors = [a for a in actors if a.is_alive]
                 except RuntimeError:
@@ -171,7 +187,8 @@ def main() -> int:
             pass
         try:
             client.apply_batch_sync(
-                [carla.command.DestroyActor(a) for a in actors], True)
+                [carla.command.DestroyActor(a) for a in actors], True
+            )
         except RuntimeError:
             pass
         print("cleaned up")

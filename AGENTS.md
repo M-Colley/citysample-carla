@@ -47,7 +47,13 @@ powershell -File tools\Build-CarlaCity.ps1                 # ~45 s for CarlaMass
 powershell -File tools\Run-CarlaCity.ps1 -ExecCmds "carla.MassBridge.Enable 1"
 ```
 
-Three things about this loop:
+Four things about this loop:
+
+- **Name the checkouts.** The scripts fall back to `C:\carla-ue58\carla` and
+  `C:\carla-ue58\UnrealEngine5_carla` and use them without a warning when they
+  exist. With more than one CARLA checkout on the machine, pass `-CarlaRoot`
+  (`-CarlaRepo` for `Run-CarlaCity.ps1`) and `-EnginePath`, or set `CARLA_DIR`
+  and `CARLA_UE_DIR`.
 
 - **Stop the server before integrating.** The running editor holds
   `UnrealEditor-Carla.dll` open; the delete fails halfway and leaves the project
@@ -73,6 +79,14 @@ python tools/carla_mass_bridge.py --test-yielding        # Epic's traffic/crowd 
 python tools/carla_junction_safety.py --scenario all     # Mode 2 junctions: contacts, left turns, crosswalks
 python tools/segmentation_census.py --settle 25          # RUN IT TWICE, see below
 python tools/carla_probe.py                              # what the server is actually serving
+python tools/carla_mass_bridge.py --test-control         # destroy() and control handover of Mass proxies
+python tools/carla_mass_bridge.py --test-collision       # collision events name the Mass pedestrian, twice
+python tools/carla_mass_relink.py --drops 6              # recycled vehicles missing from their lane's links are relocated
+python tools/carla_traffic_lights.py --traffic 60 --traffic-seconds 90   # TM cars at red lights and STOP signs
+python tools/carla_mass_flow.py --cycles 7               # Mass traffic moving and lights cycling, per ~70 s
+python tools/carla_sign_census.py                        # sign actors against the OpenDRIVE signals
+python tools/carla_ray_stream.py --distance 700          # cast_ray() far from every streaming source
+python tools/carla_tick_rate.py "all|" "capped|carla.MassBridge.MaxProxies 150"   # tick rate per condition
 ```
 
 Every Python converter has `--selftest` and needs no server.
@@ -96,6 +110,14 @@ Every Python converter has `--selftest` and needs no server.
   walker on an island walks. Whether pedestrians can reach the rest of the city
   is `xodr_to_recast_obj.py`'s `walkable : N island(s)` line; sidewalks that
   stopped at every junction once made each block side its own island.
+- **`carla_tick_rate.py` after other checks**: on the server that had just run
+  the control, collision and STOP checks, `Small_City_LVL` ran at `18.3-21.8 Hz`.
+  A fresh server ran at `42.6-50.0 Hz`. Measure the tick rate first, on a fresh
+  server.
+- **The first `set_autopilot()` of a process blocks for seconds** while Traffic
+  Manager builds its map. A position read before it and compared after it
+  includes that time: a Mass car at `47 km/h` read as a `19.6 m` handover jump.
+  Create Traffic Manager first (`client.get_trafficmanager()`).
 - **Traffic survival over a short run** — a vehicle dies only when its path
   reaches a dead end, so a short `carla_validate_xodr.py` run (7.5 s by
   default) passed a network in which no junction could be entered. Read its `junction entries`
@@ -135,6 +157,83 @@ are in the code comments too; this is the index.
   on). That looked like "`set_autopilot(True)` destroys the vehicle" and was
   reported upstream as a CARLA bug (issue 9) before the cause was found.
   `roadnetwork_to_xodr.py --selftest` now checks it.
+- **`git diff HEAD` leaves new files out of the patch.** A file added to the
+  CARLA checkout is untracked, so the regenerated patch lacks it and still
+  applies. Run `git add -N <file>` on every new file before
+  `git diff HEAD --output=...`.
+- **Traffic Manager runs in the client.** A fix under
+  `LibCarla/source/carla/trafficmanager/` reaches a test only through a rebuilt
+  and reinstalled wheel (`cmake --build Build --target carla-python-api`, then
+  `pip install --force-reinstall --no-deps <wheel>`). The server build does not
+  contain it.
+- **`carla_validate_xodr.py` without `--offline` replaces the loaded world**
+  through `generate_opendrive_world()`. Run it last, or pass `--offline`.
+- **A 2D road-surface test counts a viaduct as road.** `add_signals_to_xodr.py`
+  pushed `214` Big City signal poles more than 12 m from their road, and `64`
+  stop lines up to `24 m` back, because a freeway above covered the kerb. CARLA's
+  `Map.get_waypoint(project_to_road=False)` has the same flaw: it picks the
+  nearest lane in 3D and tests containment in 2D, so a pole under a viaduct
+  reads as inside a lane.
+- **MassTraffic's Overseer never moves City Sample vehicles.** Its query requires
+  `FMassTrafficVehicleDamageFragment`, which City Sample's vehicles lack. Recycled
+  vehicles stood on their lanes, invisible and stopped, and Mode 1 traffic
+  stalled within minutes. `v1.5.0` recorded the stall without a cause, and `51`
+  of `63` queue leaders facing a red light pointed at the light code.
+  `CarlaMassRecycle` moves them (`carla.MassBridge.RelocateRecycled`).
+- **A function-local `static TAutoConsoleVariable` registers when its function
+  first runs.** `carla.Streaming.HeroRadiusCm` and the spawn-wait variables
+  lived inside `UCarlaEpisode::SpawnActorWithInfo`, so `-ExecCmds` and console
+  settings made before the first spawn were rejected, and that spawn used the
+  defaults. Declare console variables at file scope.
+- **UBT does not relink the `Carla` module when `carla-server.lib` changes.**
+  A rebuilt `Build/LibCarla` library left `UnrealEditor-Carla.dll` linked
+  against the old one, and a server-side LibCarla fix seemed to have no effect.
+  Delete `<CitySample>/Plugins/Carla/Binaries/Win64/UnrealEditor-Carla.dll`
+  (or run a full integrate) after rebuilding `carla-server`.
+- **A client caches each actor's description by id.** A handover replaces a
+  Mass proxy by a stock actor with the same id, so the client that held the
+  proxy keeps reporting `vehicle.mass.*` and its attributes. That looked like a
+  failed handover. Read `type_id` and `role_name` through a new `carla.Client`.
+- **At a STOP sign, `get_traffic_light()` returns a `carla.TrafficSign`.**
+  It is `UCarlaStopSignSubsystem`'s hidden helper (`z = -500 m`) and has no
+  `state`. Test `isinstance(light, carla.TrafficLight)` before reading it.
+- **A connection to port `2002` switches the server to synchronous mode.** Any
+  TCP connection to the secondary-server port counts as a secondary server:
+  `OnPreTick` then switches the primary to synchronous mode at `20 Hz`
+  (`CarlaEngine.cpp:946-954`), which outlasts the connection, and a client
+  that only calls `wait_for_tick()` times out. The next frame also reads the timings of every
+  actor registered as a traffic light (ISSUES-TO-FILE.md Issue 16). Two servers
+  crashed on a light without controller after connections whose sender was
+  never identified, and the timeout looked like a hung server.
+- **`FActorRegistry::Register()` can free the entry you hold.** The patch makes
+  `Register(Actor, Desc, DormantId)` replace an actorless dormant entry when the
+  actor has the entry's kind (the handover), which deletes the old
+  `FCarlaActor`. Look the entry up again by id after `Register()`. An actor of
+  another kind binds to the entry and keeps its type: the STOP helper stays a
+  `TrafficSign`, and a pedestrian stand-in stays a `Walker` until
+  `UnbindActor()` detaches it. A first version replaced every dormant entry, so
+  the STOP helper became a traffic light without controller and Issue 16
+  crashed the server. Test `IsDormant()` before treating an entry with an actor
+  as handed over: the bridge stopped mirroring every proxy with an actor bound,
+  so each pedestrian a CARLA car hit got a new proxy id, and the old proxy stayed
+  frozen at the contact point.
+- **UE 5.8's Mass processing queue breaks processor order within a frame.** With
+  `mass.UseProcessingQueue 1` (the engine default), MassTraffic's vehicle control
+  moved far vehicles in frames in which processors declared directly before and
+  after it read their chunks as not ticking (`1,289-1,843` moves over `5 m` per
+  `10 s` on `Small_City_LVL`, `0` with the queue off). The far proxies seemed to
+  jump without a cause, and a correction placed before vehicle control changed
+  other vehicles than the ones it moved. `CarlaMassBridgeModule.cpp` turns the
+  queue off at startup. Its configuration is built when a world's Mass phases
+  start, so switch it only at startup
+  (`Run-CarlaCity.ps1 -StartupCVars "mass.UseProcessingQueue=1"`).
+- **A server log that grows by hundreds of megabytes points at a recycled vehicle
+  missing from its lane's links.** MassTraffic's Overseer then retries the
+  vehicle every frame and logs two `LogMassTraffic` errors per lane: one
+  `Small_City_LVL` server wrote `418 MB` in `23 min` after the handover checks.
+  `CarlaMassRecycle` relocates such vehicles now. Reproduce the state with
+  `carla.MassBridge.TestDropFromLaneLinks <metres>`, or run
+  `tools/carla_mass_relink.py`, which also checks the relocation.
 
 ## Rules
 
@@ -165,7 +264,7 @@ CityRoadExport/            UE plugin, -run=ExportZoneGraph
 patches/                   CARLA 1.0 patch (carla-1.0-citysample.patch) + legacy 0.10 patch
 config/                    [CarlaTagger] label rules, appended to the project's DefaultGame.ini
 docs/                      KNOWN-LIMITATIONS.md, IMPLEMENTATION-PLAN.md, showcase videos
-ISSUES-TO-FILE.md          13 CARLA issues, 12 filed upstream (#9869 corrected)
+ISSUES-TO-FILE.md          16 CARLA issues, 13 filed upstream (#9869 corrected)
 ```
 
 Read `README.md` §8 and `docs/KNOWN-LIMITATIONS.md` for remaining caveats before

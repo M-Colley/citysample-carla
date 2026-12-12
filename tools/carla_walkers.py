@@ -83,7 +83,7 @@ def main() -> int:
         return 1
     xs = [p.x for p in good]
     ys = [p.y for p in good]
-    print(f"  spread: {max(xs)-min(xs):,.0f} x {max(ys)-min(ys):,.0f} m")
+    print(f"  spread: {max(xs) - min(xs):,.0f} x {max(ys) - min(ys):,.0f} m")
 
     # 2. Do walkers spawn on it?
     print(f"\n=== spawning {args.walkers} walkers ===")
@@ -112,8 +112,9 @@ def main() -> int:
             w = world.try_spawn_actor(bp, carla.Transform(loc))
             if w:
                 walkers.append(w)
-        print(f"  spawned {len(walkers)}/{args.walkers} "
-              f"({attempts} placement attempts)")
+        print(
+            f"  spawned {len(walkers)}/{args.walkers} ({attempts} placement attempts)"
+        )
         if not walkers:
             print("  nothing spawned - the navmesh points may be under the map")
             return 1
@@ -182,18 +183,22 @@ def main() -> int:
         print(f"  gone        : {gone}")
         if dists:
             dists.sort()
-            print(f"  distance m  : min {dists[0]:.1f} median "
-                  f"{dists[len(dists)//2]:.1f} max {dists[-1]:.1f}")
+            print(
+                f"  distance m  : min {dists[0]:.1f} median "
+                f"{dists[len(dists) // 2]:.1f} max {dists[-1]:.1f}"
+            )
 
         ok = moved > 0
         if ok:
             print("\nPASS - walkers navigate the map")
         else:
-            print("\nFAIL - walkers spawned but never moved. Either the crowd "
-                  "is not being ticked (see pump() above - your own script "
-                  "must call world.tick() or world.wait_for_tick() in a loop), "
-                  "or the navmesh has sidewalk polygons that connect to "
-                  "nothing.")
+            print(
+                "\nFAIL - walkers spawned but never moved. Either the crowd "
+                "is not being ticked (see pump() above - your own script "
+                "must call world.tick() or world.wait_for_tick() in a loop), "
+                "or the navmesh has sidewalk polygons that connect to "
+                "nothing."
+            )
         return 0 if ok else 1
     finally:
         for c in controllers:
@@ -202,7 +207,8 @@ def main() -> int:
             except RuntimeError:
                 pass
         client.apply_batch_sync(
-            [carla.command.DestroyActor(a) for a in controllers + walkers], True)
+            [carla.command.DestroyActor(a) for a in controllers + walkers], True
+        )
 
 
 if __name__ == "__main__":

@@ -43,8 +43,9 @@ try:
 except Exception as e:
     log(f"WP load: {e}")
 
-acts = list(unreal.get_editor_subsystem(
-    unreal.EditorActorSubsystem).get_all_level_actors())
+acts = list(
+    unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
+)
 
 # Collect every ZoneGraphData object we can reach, by either route.
 targets = []
@@ -64,7 +65,9 @@ log(f"=== {len(targets)} ZoneGraphData object(s) ===")
 
 for how, z in targets:
     log("-" * 66)
-    log(f"[{how}] {z.get_name() if hasattr(z,'get_name') else z}  type={type(z).__name__}")
+    log(
+        f"[{how}] {z.get_name() if hasattr(z, 'get_name') else z}  type={type(z).__name__}"
+    )
 
     members = [m for m in dir(z) if not m.startswith("__")]
     log(f"  dir() -> {len(members)} members")
@@ -97,9 +100,17 @@ for how, z in targets:
 
 # The struct type itself may be exposed even if the property is not.
 log("-" * 66)
-for t in ("ZoneGraphStorage", "ZoneData", "ZoneLaneData", "ZoneLaneLinkData",
-          "ZoneGraphDataHandle", "ZoneGraphTag", "ZoneShapeComponent",
-          "ZoneShape", "ZoneGraphRenderingComponent"):
+for t in (
+    "ZoneGraphStorage",
+    "ZoneData",
+    "ZoneLaneData",
+    "ZoneLaneLinkData",
+    "ZoneGraphDataHandle",
+    "ZoneGraphTag",
+    "ZoneShapeComponent",
+    "ZoneShape",
+    "ZoneGraphRenderingComponent",
+):
     log(f"  unreal.{t}: {'present' if hasattr(unreal, t) else 'absent'}")
     if hasattr(unreal, t):
         st = getattr(unreal, t)

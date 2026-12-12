@@ -186,12 +186,16 @@ ATrafficLightBase *UCarlaStopSignSubsystem::EnsureSentinelTrafficLight()
     Sentinel->SetTrafficLightState(ETrafficLightState::Red);
     Sentinel->Tags.Add(FName(TEXT("CarlaStopSignSentinel")));
 
-    // Register as a dormant TrafficSign entry and bind the actor pointer to it:
+    // Register a dormant TrafficSign entry and bind the actor to it. The patched
+    // FActorRegistry::Register() binds an actor of another kind to a dormant
+    // entry and keeps the entry's type and state:
     //  - WorldObserver::FWorldObserver_GetActorState resolves Registry.FindCarlaActor(Sentinel)
     //    so vehicle_data.has_traffic_light == true while held at the stop line, engaging
     //    TrafficLightStage braking 14 m upstream instead of waiting for JUNCTION_LOOK_AHEAD (5 m).
-    //  - ActorType::TrafficSign keeps it out of world.get_actors().filter("traffic.traffic_light*")
-    //    and DORMANT_ID_COUNTER preserves sequential spawn IDs for client-spawned actors.
+    //  - The type id traffic.stop keeps it out of world.get_actors().filter("traffic.traffic_light*").
+    //    The TrafficSign entry keeps it out of the traffic-light timings that the recorder and
+    //    secondary servers read, since the helper has no traffic-light controller.
+    //  - DORMANT_ID_COUNTER preserves sequential spawn IDs for client-spawned actors.
     FActorDescription Desc;
     Desc.Id = TEXT("traffic.stop");
     Desc.UId = 0u;
@@ -205,7 +209,9 @@ ATrafficLightBase *UCarlaStopSignSubsystem::EnsureSentinelTrafficLight()
     {
         SentinelDormantActorId = DormantView->GetActorId();
         Episode->GetActorRegistry().Register(*Sentinel, Desc, SentinelDormantActorId);
-        if (FActorData *Data = DormantView->GetActorData())
+        // Look the entry up again: Register() may replace an entry, which frees DormantView.
+        FCarlaActor *View = Episode->GetActorRegistry().FindCarlaActor(SentinelDormantActorId);
+        if (FActorData *Data = View != nullptr ? View->GetActorData() : nullptr)
         {
             Data->Location = FDVector(FVector(0.0, 0.0, -50000.0));
             Data->Rotation = FQuat::Identity;

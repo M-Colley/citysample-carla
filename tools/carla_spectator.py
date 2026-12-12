@@ -61,7 +61,9 @@ def show(spec, settle=0.0):
     if settle:
         time.sleep(settle)
     tf = spec.get_transform()
-    print(f"  location  x={tf.location.x:9.2f}  y={tf.location.y:9.2f}  z={tf.location.z:7.2f}")
+    print(
+        f"  location  x={tf.location.x:9.2f}  y={tf.location.y:9.2f}  z={tf.location.z:7.2f}"
+    )
     print(f"  rotation  pitch={tf.rotation.pitch:7.2f}  yaw={tf.rotation.yaw:7.2f}")
 
 
@@ -71,8 +73,10 @@ def cmd_where(args, world):
     tf = world.get_spectator().get_transform()
     wp = cmap.get_waypoint(tf.location, project_to_road=True)
     if wp:
-        print(f"  nearest lane: road {wp.road_id} lane {wp.lane_id} "
-              f"s={wp.s:.1f} {'(junction)' if wp.is_junction else ''}")
+        print(
+            f"  nearest lane: road {wp.road_id} lane {wp.lane_id} "
+            f"s={wp.s:.1f} {'(junction)' if wp.is_junction else ''}"
+        )
     return 0
 
 
@@ -102,8 +106,9 @@ def cmd_top(args, world):
     ys = [s.location.y for s in spawns]
     cx, cy = (min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2
     height = max(max(xs) - min(xs), max(ys) - min(ys)) * 0.75
-    world.get_spectator().set_transform(carla.Transform(
-        carla.Location(cx, cy, height), carla.Rotation(pitch=-90.0)))
+    world.get_spectator().set_transform(
+        carla.Transform(carla.Location(cx, cy, height), carla.Rotation(pitch=-90.0))
+    )
     print(f"overhead from {height:.0f} m over ({cx:.0f}, {cy:.0f})")
     return 0
 
@@ -117,12 +122,15 @@ def cmd_follow(args, world, client):
         print(f"no vehicles present - spawning {args.vehicles}")
         tm = client.get_trafficmanager(8000)
         tm.set_osm_mode(True)
-        bps = [b for b in world.get_blueprint_library().filter("vehicle.*")
-               if b.has_attribute("number_of_wheels")
-               and int(b.get_attribute("number_of_wheels")) == 4]
+        bps = [
+            b
+            for b in world.get_blueprint_library().filter("vehicle.*")
+            if b.has_attribute("number_of_wheels")
+            and int(b.get_attribute("number_of_wheels")) == 4
+        ]
         spawns = world.get_map().get_spawn_points()
         random.shuffle(spawns)
-        for sp in spawns[:args.vehicles]:
+        for sp in spawns[: args.vehicles]:
             v = world.try_spawn_actor(random.choice(bps), sp)
             if v:
                 v.set_autopilot(True, tm.get_port())
@@ -138,18 +146,25 @@ def cmd_follow(args, world, client):
     try:
         while True:
             if not hero.is_alive:
-                alive = [v for v in world.get_actors().filter("vehicle.*") if v.is_alive]
+                alive = [
+                    v for v in world.get_actors().filter("vehicle.*") if v.is_alive
+                ]
                 if not alive:
                     print("all vehicles gone")
                     break
                 hero = alive[0]
             tf = hero.get_transform()
             yaw = math.radians(tf.rotation.yaw)
-            spec.set_transform(carla.Transform(
-                carla.Location(tf.location.x - args.distance * math.cos(yaw),
-                               tf.location.y - args.distance * math.sin(yaw),
-                               tf.location.z + args.height),
-                carla.Rotation(pitch=-12.0, yaw=tf.rotation.yaw)))
+            spec.set_transform(
+                carla.Transform(
+                    carla.Location(
+                        tf.location.x - args.distance * math.cos(yaw),
+                        tf.location.y - args.distance * math.sin(yaw),
+                        tf.location.z + args.height,
+                    ),
+                    carla.Rotation(pitch=-12.0, yaw=tf.rotation.yaw),
+                )
+            )
             time.sleep(0.03)
     except KeyboardInterrupt:
         print("\nstopped")
@@ -166,7 +181,7 @@ def cmd_follow(args, world, client):
 
 def cmd_fly(args, world):
     try:
-        import msvcrt                      # Windows-only, but ships with Python
+        import msvcrt  # Windows-only, but ships with Python
     except ImportError:
         sys.exit("fly mode needs Windows (msvcrt); use goto/follow instead")
 
@@ -177,7 +192,7 @@ def cmd_fly(args, world):
 
     while True:
         ch = msvcrt.getch()
-        if ch in (b"\x00", b"\xe0"):        # arrow keys send two bytes
+        if ch in (b"\x00", b"\xe0"):  # arrow keys send two bytes
             msvcrt.getch()
             continue
         try:
@@ -193,9 +208,11 @@ def cmd_fly(args, world):
         yaw = math.radians(rot.yaw)
         pitch = math.radians(rot.pitch)
         # Forward includes pitch so "W" flies where you are looking.
-        fwd = carla.Location(math.cos(yaw) * math.cos(pitch),
-                             math.sin(yaw) * math.cos(pitch),
-                             math.sin(pitch))
+        fwd = carla.Location(
+            math.cos(yaw) * math.cos(pitch),
+            math.sin(yaw) * math.cos(pitch),
+            math.sin(pitch),
+        )
         right = carla.Location(-math.sin(yaw), math.cos(yaw), 0.0)
 
         if k == "w":
@@ -237,7 +254,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         description=__doc__.split("\n")[1],
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=FLY_HELP)
+        epilog=FLY_HELP,
+    )
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=2000)
     ap.add_argument("--timeout", type=float, default=60.0)
@@ -252,15 +270,17 @@ def main() -> int:
     g.add_argument("--z", type=float, default=20.0)
     g.add_argument("--pitch", type=float, default=-20.0)
     g.add_argument("--yaw", type=float, default=0.0)
-    g.add_argument("--spawn", type=int, default=None,
-                   help="go to spawn point N instead of x/y")
+    g.add_argument(
+        "--spawn", type=int, default=None, help="go to spawn point N instead of x/y"
+    )
 
     f = sub.add_parser("follow", help="chase a vehicle")
     f.add_argument("--index", type=int, default=0)
     f.add_argument("--distance", type=float, default=8.0)
     f.add_argument("--height", type=float, default=3.5)
-    f.add_argument("--vehicles", type=int, default=0,
-                   help="spawn this many if the map has none")
+    f.add_argument(
+        "--vehicles", type=int, default=0, help="spawn this many if the map has none"
+    )
 
     fl = sub.add_parser("fly", help="drive the spectator with WASD")
     fl.add_argument("--speed", type=float, default=5.0, help="metres per keypress")

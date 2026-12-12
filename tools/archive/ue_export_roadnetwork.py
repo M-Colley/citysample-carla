@@ -64,15 +64,19 @@ import os
 import sys
 
 try:
-    import unreal  # noqa: F401
+    import unreal
 except ImportError:
-    print("This script must be run inside the Unreal editor's Python "
-          "environment. See the module docstring.", file=sys.stderr)
+    print(
+        "This script must be run inside the Unreal editor's Python "
+        "environment. See the module docstring.",
+        file=sys.stderr,
+    )
     raise SystemExit(2)
 
 
 OUT_DEFAULT = os.path.join(
-    os.path.expanduser("~"), "Desktop", "unreal city", "citysample-roadnetwork.json")
+    os.path.expanduser("~"), "Desktop", "unreal city", "citysample-roadnetwork.json"
+)
 
 
 def log(m: str) -> None:
@@ -87,8 +91,9 @@ def warn(m: str) -> None:
 def open_map(map_path: str) -> bool:
     """Load a level by package path, e.g. /Game/Map/Small_City_LVL."""
     for attempt in (
-        lambda: unreal.get_editor_subsystem(
-            unreal.LevelEditorSubsystem).load_level(map_path),
+        lambda: unreal.get_editor_subsystem(unreal.LevelEditorSubsystem).load_level(
+            map_path
+        ),
         lambda: unreal.EditorLevelLibrary.load_level(map_path),
     ):
         try:
@@ -112,8 +117,10 @@ def load_world_partition_actors() -> None:
     try:
         lib = unreal.WorldPartitionBlueprintLibrary
     except AttributeError:
-        warn("WorldPartitionBlueprintLibrary unavailable - relying on "
-             "always-loaded actors only.")
+        warn(
+            "WorldPartitionBlueprintLibrary unavailable - relying on "
+            "always-loaded actors only."
+        )
         return
     try:
         descs = lib.get_actor_descs() if hasattr(lib, "get_actor_descs") else None
@@ -131,15 +138,20 @@ def load_world_partition_actors() -> None:
             return
         except Exception:
             continue
-    warn("could not force-load World Partition cells. If the actor count below "
-         "looks small, open the level in the editor GUI and use the World "
-         "Partition window to load all regions, then re-run.")
+    warn(
+        "could not force-load World Partition cells. If the actor count below "
+        "looks small, open the level in the editor GUI and use the World "
+        "Partition window to load all regions, then re-run."
+    )
 
 
 def all_level_actors():
     try:
-        return list(unreal.get_editor_subsystem(
-            unreal.EditorActorSubsystem).get_all_level_actors())
+        return list(
+            unreal.get_editor_subsystem(
+                unreal.EditorActorSubsystem
+            ).get_all_level_actors()
+        )
     except Exception:
         pass
     try:
@@ -179,7 +191,9 @@ def find_zonegraph(actors):
 
 
 def find_builders(actors):
-    return [a for a in actors if prop(a, "road_splines_map", "RoadSplinesMap") is not None]
+    return [
+        a for a in actors if prop(a, "road_splines_map", "RoadSplinesMap") is not None
+    ]
 
 
 def probe_storage(zg):
@@ -191,7 +205,10 @@ def probe_storage(zg):
     try:
         sub = unreal.get_editor_subsystem(unreal.ZoneGraphSubsystem)
         if sub:
-            return None, "ZoneGraphSubsystem exists (needs a query API, not a direct read)"
+            return (
+                None,
+                "ZoneGraphSubsystem exists (needs a query API, not a direct read)",
+            )
     except Exception:
         pass
     return None, "UNREACHABLE from Python"
@@ -202,7 +219,9 @@ def lanes_from_storage(storage):
     """Flatten FZoneGraphStorage into per-lane polylines with width and links."""
     lanes_raw = prop(storage, "lanes", "Lanes", default=[]) or []
     points = prop(storage, "lane_points", "LanePoints", default=[]) or []
-    tangents = prop(storage, "lane_tangent_vectors", "LaneTangentVectors", default=[]) or []
+    tangents = (
+        prop(storage, "lane_tangent_vectors", "LaneTangentVectors", default=[]) or []
+    )
     links = prop(storage, "lane_links", "LaneLinks", default=[]) or []
 
     out = []
@@ -216,19 +235,27 @@ def lanes_from_storage(storage):
         pts = []
         for i in range(pb, min(pe, len(points))):
             t = tangents[i] if i < len(tangents) else None
-            pts.append({"pos": vec(points[i]),
-                        "tangent": vec(t) if t is not None else [0.0, 0.0, 0.0]})
+            pts.append(
+                {
+                    "pos": vec(points[i]),
+                    "tangent": vec(t) if t is not None else [0.0, 0.0, 0.0],
+                }
+            )
         if len(pts) < 2:
             continue
 
         lks = []
         for i in range(lb, min(le, len(links))):
             lk = links[i]
-            lks.append({
-                "dest": int(prop(lk, "dest_lane_index", "DestLaneIndex", default=-1) or -1),
-                "type": str(prop(lk, "type", "Type", default="")),
-                "flags": str(prop(lk, "flags", "Flags", default="")),
-            })
+            lks.append(
+                {
+                    "dest": int(
+                        prop(lk, "dest_lane_index", "DestLaneIndex", default=-1) or -1
+                    ),
+                    "type": str(prop(lk, "type", "Type", default="")),
+                    "flags": str(prop(lk, "flags", "Flags", default="")),
+                }
+            )
 
         out.append({"index": idx, "points": pts, "width_cm": width, "links": lks})
     return out
@@ -280,13 +307,15 @@ def roads_from_zonegraph(zg_actors):
             # the proper answer is the group's lateral centre.
             rep = max(group, key=lambda i: lanes[i]["width_cm"])
             ln = lanes[rep]
-            roads.append({
-                "id": f"{zg.get_name()}_g{gi}",
-                "points": ln["points"],
-                "lane_width_cm": ln["width_cm"],
-                "unidirectional": True,   # ZoneGraph lanes are directed
-                "lane_count": len(group),
-            })
+            roads.append(
+                {
+                    "id": f"{zg.get_name()}_g{gi}",
+                    "points": ln["points"],
+                    "lane_width_cm": ln["width_cm"],
+                    "unidirectional": True,  # ZoneGraph lanes are directed
+                    "lane_count": len(group),
+                }
+            )
     return roads, total_lanes
 
 
@@ -299,9 +328,11 @@ def survey():
     actors = all_level_actors()
     log(f"loaded actors in level: {len(actors)}")
     if len(actors) < 1000:
-        warn("small for a City Sample level. World Partition cells that are not "
-             "loaded are invisible here - load the regions first or you will "
-             "export a fraction of the city.")
+        warn(
+            "small for a City Sample level. World Partition cells that are not "
+            "loaded are invisible here - load the regions first or you will "
+            "export a fraction of the city."
+        )
 
     zgs = find_zonegraph(actors)
     log(f"ZoneGraphData actors (PRIMARY source): {len(zgs)}")
@@ -315,12 +346,20 @@ def survey():
     log(f"MassTrafficBuilder actors (fallback, expected EMPTY): {len(builders)}")
     for b in builders:
         n = len(prop(b, "road_splines_map", "RoadSplinesMap", default={}) or {})
-        log(f"  - {b.get_name()} [{class_name(b)}]: {n} road splines"
-            + ("  <-- unexpectedly populated, prefer this" if n else "  (empty, as expected)"))
+        log(
+            f"  - {b.get_name()} [{class_name(b)}]: {n} road splines"
+            + (
+                "  <-- unexpectedly populated, prefer this"
+                if n
+                else "  (empty, as expected)"
+            )
+        )
 
     if not zgs:
-        warn("no ZoneGraphData found. Either the region is not loaded, or the "
-             "ZoneGraph plugin is disabled so the class is not registered.")
+        warn(
+            "no ZoneGraphData found. Either the region is not loaded, or the "
+            "ZoneGraph plugin is disabled so the class is not registered."
+        )
     return {"zonegraph": zgs, "builders": builders}
 
 
@@ -351,13 +390,16 @@ def export(out_path: str) -> int:
         json.dump(net, fh, indent=1)
 
     log("=" * 66)
-    log(f"wrote {out_path}: {len(net['roads'])} roads, "
-        f"{sum(len(r['points']) for r in net['roads'])} points")
-    log("Next: python tools/roadnetwork_to_xodr.py "
-        f"\"{out_path}\" -o CitySample.xodr")
-    warn("junctions are NOT yet derived from ZoneGraph links - CARLA will treat "
-         "roads as isolated until that is added. Validate geometry first, then "
-         "tackle junctions.")
+    log(
+        f"wrote {out_path}: {len(net['roads'])} roads, "
+        f"{sum(len(r['points']) for r in net['roads'])} points"
+    )
+    log(f'Next: python tools/roadnetwork_to_xodr.py "{out_path}" -o CitySample.xodr')
+    warn(
+        "junctions are NOT yet derived from ZoneGraph links - CARLA will treat "
+        "roads as isolated until that is added. Validate geometry first, then "
+        "tackle junctions."
+    )
     return 0
 
 

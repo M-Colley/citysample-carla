@@ -44,6 +44,8 @@ struct FAgent
     /// rad/s, positive turning right (UE yaw). Zero for pedestrians.
     float YawRate = 0.0f;
     EAgentKind Kind = EAgentKind::MassPedestrian;
+    /// CARLA actor id, 0 for Mass pedestrians.
+    uint32 Id = 0;
 };
 
 /// The time interval during which an agent overlaps one path segment

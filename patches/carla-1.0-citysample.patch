@@ -1,8 +1,142 @@
 diff --git a/LibCarla/source/carla/nav/Navigation.cpp b/LibCarla/source/carla/nav/Navigation.cpp
-index 4720511..1a16773 100644
+index 4720511..b1e6430 100644
 --- a/LibCarla/source/carla/nav/Navigation.cpp
 +++ b/LibCarla/source/carla/nav/Navigation.cpp
-@@ -1085,34 +1085,43 @@ namespace nav {
+@@ -40,6 +40,11 @@ namespace nav {
+   static const float AGENT_UNBLOCK_DISTANCE = 0.5f;
+   static const float AGENT_UNBLOCK_DISTANCE_SQUARED = AGENT_UNBLOCK_DISTANCE * AGENT_UNBLOCK_DISTANCE;
+   static const float AGENT_UNBLOCK_TIME = 4.0f;
++  // Vehicles enter the crowd only within this distance of a walker, nearest
++  // first, and leave this many agents free for walkers added later.
++  static const float VEHICLE_CROWD_RADIUS = 50.0f;
++  static const float VEHICLE_CROWD_RADIUS_SQUARED = VEHICLE_CROWD_RADIUS * VEHICLE_CROWD_RADIUS;
++  static const int   WALKER_AGENT_RESERVE = 50;
+   // Longest simulation time the crowd catches up in one update, and its largest Detour step.
+   static const double MAX_NAV_CATCH_UP = 1.0;
+   static const double MAX_NAV_STEP = 0.1;
+@@ -683,9 +688,9 @@ namespace nav {
+         _crowd->removeAgent(it->second);
+       }
+       _walker_manager.RemoveWalker(id);
+-      // remove from mapping
+-      _mapped_walkers_id.erase(it);
++      // remove from mapping (the index first: erasing it invalidates it)
+       _mapped_by_index.erase(it->second);
++      _mapped_walkers_id.erase(it);
+ 
+       return true;
+     }
+@@ -699,9 +704,9 @@ namespace nav {
+         std::scoped_lock<std::mutex> lock(_mutex);
+         _crowd->removeAgent(it->second);
+       }
+-      // remove from mapping
+-      _mapped_vehicles_id.erase(it);
++      // remove from mapping (the index first: erasing it invalidates it)
+       _mapped_by_index.erase(it->second);
++      _mapped_vehicles_id.erase(it);
+ 
+       return true;
+     }
+@@ -711,25 +716,83 @@ namespace nav {
+ 
+   // add/update/delete vehicles in crowd
+   bool Navigation::UpdateVehicles(std::vector<VehicleCollisionInfo> vehicles) {
+-    std::unordered_set<carla::rpc::ActorId> updated;
+ 
+-    // add all current mapped vehicles in the set
+-    for (auto &&entry : _mapped_vehicles_id) {
+-      updated.insert(entry.first);
++    // check if all is ready
++    if (!_ready) {
++      return false;
+     }
+ 
+-    // add all vehicles (if already exists, it gets updated only)
+-    for (auto &&entry : vehicles) {
+-      // try to add or update the vehicle
+-      AddOrUpdateVehicle(entry);
+-      // mark as updated (to avoid removing it in this frame)
+-      updated.erase(entry.id);
++    DEBUG_ASSERT(_crowd != nullptr);
++
++    // Walkers avoid only the vehicles near them, and the crowd holds MAX_AGENTS
++    // agents, walkers and vehicles together. With more vehicles than agents,
++    // the vehicles filled the crowd, every tick logged one line per vehicle
++    // that did not fit, and walkers added later found no free agent. Keep the
++    // vehicles within VEHICLE_CROWD_RADIUS of a walker, nearest first, and
++    // leave WALKER_AGENT_RESERVE agents free.
++    std::vector<std::pair<float, float>> walkers;
++    {
++      // critical section, force single thread running this
++      std::scoped_lock<std::mutex> lock(_mutex);
++      walkers.reserve(_mapped_walkers_id.size());
++      for (auto &&entry : _mapped_walkers_id) {
++        const dtCrowdAgent *agent = _crowd->getAgent(entry.second);
++        if (agent != nullptr && agent->active) {
++          // Recast is y-up: npos holds (x, z, y)
++          walkers.emplace_back(agent->npos[0], agent->npos[2]);
++        }
++      }
++    }
++    std::vector<std::pair<float, size_t>> candidates;  // squared distance to the nearest walker, index
++    for (size_t i = 0; i < vehicles.size(); ++i) {
++      const carla::geom::Location &location = vehicles[i].transform.location;
++      float nearest = VEHICLE_CROWD_RADIUS_SQUARED;
++      bool found = false;
++      for (const auto &walker : walkers) {
++        const float dx = location.x - walker.first;
++        const float dy = location.y - walker.second;
++        const float distance = dx * dx + dy * dy;
++        if (distance <= nearest) {
++          nearest = distance;
++          found = true;
++        }
++      }
++      if (found) {
++        candidates.emplace_back(nearest, i);
++      }
++    }
++    const size_t capacity = static_cast<size_t>(
++        std::max(0, MAX_AGENTS - static_cast<int>(walkers.size()) - WALKER_AGENT_RESERVE));
++    if (candidates.size() > capacity) {
++      std::sort(candidates.begin(), candidates.end());
++      static std::once_flag logged;
++      std::call_once(logged, [&]() {
++        logging::log("Navigation:", candidates.size(), "vehicles within", VEHICLE_CROWD_RADIUS,
++            "m of a walker exceed the", capacity, "free crowd agents; walkers avoid the nearest", capacity);
++      });
++      candidates.resize(capacity);
++    }
++    std::unordered_set<carla::rpc::ActorId> kept;
++    kept.reserve(candidates.size());
++    for (auto &&entry : candidates) {
++      kept.insert(vehicles[entry.second].id);
++    }
++
++    // remove the vehicles that are gone or no longer near a walker first, so
++    // the agents they free are available to the vehicles added below
++    std::vector<carla::rpc::ActorId> stale;
++    for (auto &&entry : _mapped_vehicles_id) {
++      if (kept.count(entry.first) == 0) {
++        stale.push_back(entry.first);
++      }
++    }
++    for (auto id : stale) {
++      RemoveAgent(id);
+     }
+ 
+-    // remove all vehicles not updated (they don't exist in this frame)
+-    for (auto &&entry : updated) {
+-      // remove agent not updated
+-      RemoveAgent(entry);
++    // add the kept vehicles (if already exists, it gets updated only)
++    for (auto &&entry : candidates) {
++      AddOrUpdateVehicle(vehicles[entry.second]);
+     }
+ 
+     return true;
+@@ -1085,34 +1148,43 @@ namespace nav {
      DEBUG_ASSERT(_nav_query != nullptr);
  
      // filter
@@ -45,17 +179,17 @@ index 4720511..1a16773 100644
 +
 +    if (try_sample(filter)) {
 +      return true;
-+    }
-+
+     }
+ 
+-    return (rounds > 0);
 +    // OpenDRIVE maps without explicit sidewalk lanes can still build walkable
 +    // crosswalk/grass navmeshes accepted by default crowd filter 0.
 +    if (use_default_filter) {
 +      filter2.setIncludeFlags(CARLA_TYPE_SIDEWALK | CARLA_TYPE_CROSSWALK | CARLA_TYPE_GRASS);
 +      filter2.setExcludeFlags(CARLA_TYPE_NONE);
 +      return try_sample(&filter2);
-     }
- 
--    return (rounds > 0);
++    }
++
 +    return false;
    }
  
@@ -472,6 +606,359 @@ index 25579b7..d4de499 100644
    }
  }
  
+diff --git a/LibCarla/source/carla/trafficmanager/Constants.h b/LibCarla/source/carla/trafficmanager/Constants.h
+index 02fbee8..89cbf4e 100644
+--- a/LibCarla/source/carla/trafficmanager/Constants.h
++++ b/LibCarla/source/carla/trafficmanager/Constants.h
+@@ -349,12 +349,35 @@ namespace StuckRecovery {
+ static const float STUCK_SPEED = 0.3f;         // m/s
+ static const double STUCK_TIME = 3.0;          // s immobile before recovery
+ static const double PHASE_DURATION = 1.5;      // s per K-turn phase
+-static const float REVERSE_THROTTLE = 0.5f;
+-static const float FORWARD_THROTTLE = 0.3f;
++// Equal throttle: with 0.5 reverse and 0.3 forward the forward phase only
++// cancelled the backward roll, so the vehicle crept backwards each cycle.
++static const float REVERSE_THROTTLE = 0.4f;
++static const float FORWARD_THROTTLE = 0.4f;
+ static const float RECOVERY_STEER = 0.8f;
+ static const float ALIGN_ENTER_DEVIATION = 0.6f;  // normalised angle (~108 deg)
+ static const float ALIGN_EXIT_DEVIATION = 0.1f;   // normalised angle (~18 deg)
+ static const float MISALIGN_MAX_SPEED = 3.5f;     // m/s
++// A phase changes direction only after braking below this speed.
++static const float PHASE_STOP_SPEED = 0.2f;       // m/s
++// A reverse phase needs this much free space behind the rear bumper,
++// across the half width plus REVERSE_LATERAL_MARGIN (the rear swings
++// out at full lock). Any actor the Traffic Manager tracks counts.
++static const float REVERSE_CLEARANCE = 3.0f;      // m
++static const float REVERSE_LATERAL_MARGIN = 1.0f; // m
++static const float REVERSE_VERTICAL_RANGE = 3.0f; // m
++// Within a junction, and for HAZARD_HOLDOFF after a hazard stop, a
++// target far off the heading comes from the turn geometry or from
++// braking past the path, so it does not start a K-turn.
++static const double HAZARD_HOLDOFF = 3.0;         // s
++// After a K-turn the vehicle drives at most POST_RECOVERY_SPEED until
++// it is within POST_RECOVERY_PATH_DISTANCE of its path.
++static const double POST_RECOVERY_TIME = 8.0;     // s
++static const float POST_RECOVERY_SPEED = 3.0f;    // m/s
++static const float POST_RECOVERY_PATH_DISTANCE = 1.0f; // m
++// Two vehicles standing nose to nose, each braking for the other, for
++// DEADLOCK_TIME: the lower actor id backs off for one phase.
++static const double DEADLOCK_TIME = 5.0;          // s
++static const float HEAD_ON_FACING = -0.5f;        // heading dot product
+ } // namespace StuckRecovery
+ 
+ namespace TrackTraffic {
+diff --git a/LibCarla/source/carla/trafficmanager/MotionPlanStage.cpp b/LibCarla/source/carla/trafficmanager/MotionPlanStage.cpp
+index b238f03..726c872 100644
+--- a/LibCarla/source/carla/trafficmanager/MotionPlanStage.cpp
++++ b/LibCarla/source/carla/trafficmanager/MotionPlanStage.cpp
+@@ -232,6 +232,25 @@ void MotionPlanStage::Update(const unsigned long index) {
+     if (std::abs(angular_deviation) > 0.25f) {  // > 45 degrees
+       dynamic_target_velocity = std::min(dynamic_target_velocity, 3.0f);
+     }
++    // After a K-turn the vehicle may stand off its path: drive slowly until
++    // it is back on it.
++    {
++      const auto post_it = post_recovery_until.find(actor_id);
++      if (post_it != post_recovery_until.end()) {
++        const cg::Transform path_transform = waypoint_buffer.front()->GetTransform();
++        const cg::Vector3D path_forward = path_transform.GetForwardVector();
++        const float off_x = vehicle_location.x - path_transform.location.x;
++        const float off_y = vehicle_location.y - path_transform.location.y;
++        const float path_distance = std::abs(off_x * path_forward.y - off_y * path_forward.x);
++        if (path_distance < constants::StuckRecovery::POST_RECOVERY_PATH_DISTANCE ||
++            current_timestamp.elapsed_seconds > post_it->second) {
++          post_recovery_until.erase(post_it);
++        } else {
++          dynamic_target_velocity =
++              std::min(dynamic_target_velocity, constants::StuckRecovery::POST_RECOVERY_SPEED);
++        }
++      }
++    }
+     // --- Stuck / misaligned vehicle recovery (K-turn) -----------------
+     // Two situations the forward PID cannot solve: a vehicle commanded to
+     // move (no red light, no vehicle ahead) that stays immobile is wedged
+@@ -245,57 +264,123 @@ void MotionPlanStage::Update(const unsigned long index) {
+       using namespace constants::StuckRecovery;
+       const double now = current_timestamp.elapsed_seconds;
+       const float abs_deviation = std::abs(angular_deviation);
++      if (emergency_stop) {
++        last_hazard_stop[actor_id] = now;
++        // A vehicle that brakes for a hazard or a red light is waiting for
++        // it. Restart its stuck timer, so the K-turn cannot fire on the first
++        // tick after the hazard clears.
++        stuck_since.erase(actor_id);
++      }
++
++      // Two vehicles standing nose to nose, each braking for the other, never
++      // move again. The lower id backs off when the space behind it is free.
++      bool head_on_deadlock = false;
++      if (collision_emergency_stop && !tl_hazard && collision_hazard.hazard &&
++          vehicle_speed < STUCK_SPEED && actor_id < collision_hazard.hazard_actor_id &&
++          simulation_state.ContainsActor(collision_hazard.hazard_actor_id)) {
++        const ActorId other_id = collision_hazard.hazard_actor_id;
++        const cg::Vector3D other_heading = simulation_state.GetHeading(other_id);
++        const float facing = vehicle_heading.x * other_heading.x + vehicle_heading.y * other_heading.y;
++        if (facing < HEAD_ON_FACING && simulation_state.GetVelocity(other_id).Length() < STUCK_SPEED) {
++          const auto since_it = head_on_since.insert({actor_id, now}).first;
++          head_on_deadlock = (now - since_it->second > DEADLOCK_TIME);
++        } else {
++          head_on_since.erase(actor_id);
++        }
++      } else {
++        head_on_since.erase(actor_id);
++      }
++
+       bool recovering = false;
+       auto rec_it = recovery_state.find(actor_id);
+       if (rec_it != recovery_state.end()) {
+-        if (abs_deviation < ALIGN_EXIT_DEVIATION) {
++        RecoveryState &rs = rec_it->second;
++        const bool aligned = abs_deviation < ALIGN_EXIT_DEVIATION;
++        if (!rs.deadlock && (aligned || emergency_stop)) {
++          // Aligned: resume the PID. A hazard ends the maneuver; the
++          // emergency brake below holds the vehicle.
+           recovery_state.erase(rec_it);
+           stuck_since.erase(actor_id);
+-          // Seed the fresh PID state with the current deviation: a zeroed
+-          // previous deviation would make the first post-recovery tick see
+-          // the full residual error as a one-tick change and kick the
+-          // derivative term into a saturated steer, restarting the swing
+-          // the K-turn just corrected.
+-          pid_state_map[actor_id] = StateEntry{current_timestamp, angular_deviation, 0.0f, 0.0f};
++          if (aligned) {
++            post_recovery_until[actor_id] = now + POST_RECOVERY_TIME;
++            // Seed the fresh PID state with the current deviation: a zeroed
++            // previous deviation would make the first post-recovery tick see
++            // the full residual error as a one-tick change and kick the
++            // derivative term into a saturated steer, restarting the swing
++            // the K-turn just corrected.
++            pid_state_map[actor_id] = StateEntry{current_timestamp, angular_deviation, 0.0f, 0.0f};
++          }
++        } else if (rs.deadlock && rs.braking && vehicle_speed <= PHASE_STOP_SPEED) {
++          // The back-off phase is over; the standoff timer starts again.
++          recovery_state.erase(rec_it);
++          head_on_since[actor_id] = now;
+         } else {
+           recovering = true;
+-          if (now >= rec_it->second.phase_until) {
+-            rec_it->second.reversing = !rec_it->second.reversing;
+-            rec_it->second.phase_until = now + PHASE_DURATION;
++          if (rs.braking) {
++            if (vehicle_speed <= PHASE_STOP_SPEED) {
++              rs.braking = false;
++              // Alternate direction, but never start a reverse phase into an
++              // occupied space.
++              rs.reversing = !rs.reversing &&
++                             !IsReverseBlocked(actor_id, vehicle_location, vehicle_heading);
++              rs.phase_until = now + PHASE_DURATION;
++            }
++          } else if (now >= rs.phase_until ||
++                     (rs.reversing && IsReverseBlocked(actor_id, vehicle_location, vehicle_heading))) {
++            // Stop before changing direction, and stop a reverse phase as
++            // soon as something enters the space behind.
++            rs.braking = true;
+           }
+           // Refresh the latched direction only once the deviation sign is
+           // unambiguous (target no longer near dead-astern).
+-          if (abs_deviation < 0.5f) {
+-            rec_it->second.steer_direction =
+-                (angular_deviation > 0.0f) ? 1.0f : -1.0f;
++          if (!rs.deadlock && abs_deviation < 0.5f) {
++            rs.steer_direction = (angular_deviation > 0.0f) ? 1.0f : -1.0f;
+           }
+         }
+       }
+-      if (!recovering && !emergency_stop) {
+-        bool stuck_trigger = false;
+-        if (dynamic_target_velocity > STUCK_SPEED && vehicle_speed < STUCK_SPEED) {
+-          auto stuck_it = stuck_since.insert({actor_id, now}).first;
+-          stuck_trigger = (now - stuck_it->second > STUCK_TIME);
+-        } else {
+-          stuck_since.erase(actor_id);
+-        }
+-        const bool misaligned = abs_deviation > ALIGN_ENTER_DEVIATION &&
+-                                vehicle_speed < MISALIGN_MAX_SPEED;
+-        if (stuck_trigger || misaligned) {
+-          recovery_state[actor_id] = RecoveryState{
+-              now + PHASE_DURATION, true,
+-              (angular_deviation > 0.0f) ? 1.0f : -1.0f};
+-          recovering = true;
++      if (!recovering) {
++        if (head_on_deadlock) {
++          if (!IsReverseBlocked(actor_id, vehicle_location, vehicle_heading)) {
++            recovery_state[actor_id] = RecoveryState{now + PHASE_DURATION, true, 0.0f, false, true};
++            recovering = true;
++          }
++        } else if (!emergency_stop) {
++          bool stuck_trigger = false;
++          if (dynamic_target_velocity > STUCK_SPEED && vehicle_speed < STUCK_SPEED) {
++            auto stuck_it = stuck_since.insert({actor_id, now}).first;
++            stuck_trigger = (now - stuck_it->second > STUCK_TIME);
++          } else {
++            stuck_since.erase(actor_id);
++          }
++          const auto hazard_it = last_hazard_stop.find(actor_id);
++          const bool recent_hazard = hazard_it != last_hazard_stop.end() &&
++                                     now - hazard_it->second < HAZARD_HOLDOFF;
++          const bool in_junction = waypoint_buffer.front()->CheckJunction();
++          const bool misaligned = abs_deviation > ALIGN_ENTER_DEVIATION &&
++                                  vehicle_speed < MISALIGN_MAX_SPEED &&
++                                  !in_junction && !recent_hazard;
++          if (stuck_trigger || misaligned) {
++            const bool reverse_free = !IsReverseBlocked(actor_id, vehicle_location, vehicle_heading);
++            recovery_state[actor_id] = RecoveryState{
++                now + PHASE_DURATION, reverse_free,
++                (angular_deviation > 0.0f) ? 1.0f : -1.0f, false, false};
++            recovering = true;
++          }
+         }
+       }
+       if (recovering) {
+         const RecoveryState &rs = recovery_state.at(actor_id);
+         carla::rpc::VehicleControl recovery_control;
+         recovery_control.reverse = rs.reversing;
+-        recovery_control.throttle = rs.reversing ? REVERSE_THROTTLE : FORWARD_THROTTLE;
+-        recovery_control.brake = 0.0f;
+         recovery_control.steer =
+             (rs.reversing ? -rs.steer_direction : rs.steer_direction) * RECOVERY_STEER;
++        if (rs.braking) {
++          recovery_control.throttle = 0.0f;
++          recovery_control.brake = 1.0f;
++        } else {
++          recovery_control.throttle = rs.reversing ? REVERSE_THROTTLE : FORWARD_THROTTLE;
++          recovery_control.brake = 0.0f;
++        }
+         output_array.at(index) = carla::rpc::Command::ApplyVehicleControl(actor_id, recovery_control);
+         return;
+       }
+@@ -713,11 +798,51 @@ float MotionPlanStage::GetTurnTargetVelocity(const Buffer &waypoint_buffer,
+                            max_target_velocity);
+ }
+ 
++bool MotionPlanStage::IsReverseBlocked(const ActorId actor_id,
++                                       const cg::Location &location,
++                                       const cg::Vector3D &heading) const {
++  using namespace constants::StuckRecovery;
++  const float norm = std::sqrt(heading.x * heading.x + heading.y * heading.y);
++  if (norm < 1e-3f) {
++    return false;
++  }
++  const float ux = heading.x / norm;
++  const float uy = heading.y / norm;
++  const cg::Vector3D ego_extent = simulation_state.GetDimensions(actor_id);
++  // Swept space: from the vehicle centre back to REVERSE_CLEARANCE behind the
++  // rear bumper. Other actors are bounded by a circle of their largest
++  // half extent.
++  const float reach = -ego_extent.x - REVERSE_CLEARANCE;
++  const float half_width = ego_extent.y + REVERSE_LATERAL_MARGIN;
++  for (const ActorId other_id : simulation_state.GetActorSet()) {
++    if (other_id == actor_id) {
++      continue;
++    }
++    const cg::Location other = simulation_state.GetLocation(other_id);
++    if (std::abs(other.z - location.z) > REVERSE_VERTICAL_RANGE) {
++      continue;
++    }
++    const float dx = other.x - location.x;
++    const float dy = other.y - location.y;
++    const float along = dx * ux + dy * uy;
++    const float lateral = std::abs(dy * ux - dx * uy);
++    const cg::Vector3D other_extent = simulation_state.GetDimensions(other_id);
++    const float radius = std::max(other_extent.x, other_extent.y);
++    if (along + radius >= reach && along - radius <= 0.0f && lateral - radius <= half_width) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ void MotionPlanStage::RemoveActor(const ActorId actor_id) {
+   pid_state_map.erase(actor_id);
+   teleportation_instance.erase(actor_id);
+   stuck_since.erase(actor_id);
+   recovery_state.erase(actor_id);
++  last_hazard_stop.erase(actor_id);
++  post_recovery_until.erase(actor_id);
++  head_on_since.erase(actor_id);
+ }
+ 
+ void MotionPlanStage::Reset() {
+@@ -725,6 +850,9 @@ void MotionPlanStage::Reset() {
+   teleportation_instance.clear();
+   stuck_since.clear();
+   recovery_state.clear();
++  last_hazard_stop.clear();
++  post_recovery_until.clear();
++  head_on_since.clear();
+ }
+ 
+ } // namespace traffic_manager
+diff --git a/LibCarla/source/carla/trafficmanager/MotionPlanStage.h b/LibCarla/source/carla/trafficmanager/MotionPlanStage.h
+index 2bed03c..28c8c33 100644
+--- a/LibCarla/source/carla/trafficmanager/MotionPlanStage.h
++++ b/LibCarla/source/carla/trafficmanager/MotionPlanStage.h
+@@ -50,9 +50,19 @@ private:
+     // itself when the target sits near dead-astern: each rock past 180 deg
+     // flips the sign and the phases undo each other.
+     float steer_direction;
++    // Braking to a stop before the next phase changes direction.
++    bool braking;
++    // A single reverse phase that resolves a nose-to-nose standoff.
++    bool deadlock;
+   };
+   std::unordered_map<ActorId, double> stuck_since;
+   std::unordered_map<ActorId, RecoveryState> recovery_state;
++  // Last time each vehicle braked for a hazard.
++  std::unordered_map<ActorId, double> last_hazard_stop;
++  // End of the reduced speed after a K-turn.
++  std::unordered_map<ActorId, double> post_recovery_until;
++  // When each vehicle started standing nose to nose with its hazard.
++  std::unordered_map<ActorId, double> head_on_since;
+   ControlFrame &output_array;
+   cc::Timestamp current_timestamp;
+   RandomGenerator &random_device;
+@@ -117,6 +127,11 @@ public:
+ 
+   void Update(const unsigned long index);
+ 
++  // True when an actor occupies the space a reverse phase would sweep.
++  bool IsReverseBlocked(const ActorId actor_id,
++                        const cg::Location &location,
++                        const cg::Vector3D &heading) const;
++
+   void RemoveActor(const ActorId actor_id);
+ 
+   void Reset();
+diff --git a/LibCarla/source/carla/trafficmanager/SimulationState.cpp b/LibCarla/source/carla/trafficmanager/SimulationState.cpp
+index 5ec04cd..e13a4e7 100644
+--- a/LibCarla/source/carla/trafficmanager/SimulationState.cpp
++++ b/LibCarla/source/carla/trafficmanager/SimulationState.cpp
+@@ -20,6 +20,10 @@ bool SimulationState::ContainsActor(ActorId actor_id) const {
+   return actor_set.find(actor_id) != actor_set.end();
+ }
+ 
++const std::unordered_set<ActorId> &SimulationState::GetActorSet() const {
++  return actor_set;
++}
++
+ void SimulationState::RemoveActor(ActorId actor_id) {
+   actor_set.erase(actor_id);
+   kinematic_state_map.erase(actor_id);
+diff --git a/LibCarla/source/carla/trafficmanager/SimulationState.h b/LibCarla/source/carla/trafficmanager/SimulationState.h
+index ef85981..b99d1b4 100644
+--- a/LibCarla/source/carla/trafficmanager/SimulationState.h
++++ b/LibCarla/source/carla/trafficmanager/SimulationState.h
+@@ -67,6 +67,9 @@ public :
+   // Method to verify if an actor is present currently present in the simulation state.
+   bool ContainsActor(ActorId actor_id) const;
+ 
++  // Ids of every actor the state holds, registered or not.
++  const std::unordered_set<ActorId> &GetActorSet() const;
++
+   // Method to remove an actor from simulation state.
+   void RemoveActor(ActorId actor_id);
+ 
 diff --git a/Unreal/CarlaUnreal/Config/DefaultGame.ini b/Unreal/CarlaUnreal/Config/DefaultGame.ini
 index 528f38b..99ef5b4 100644
 --- a/Unreal/CarlaUnreal/Config/DefaultGame.ini
@@ -487,18 +974,18 @@ index 528f38b..99ef5b4 100644
  ; what the cooked maps reference; without these, those blueprints fail to spawn.
  +DirectoriesToAlwaysCook=(Path="/Game/Carla/Blueprints/Vehicles")
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorDispatcher.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorDispatcher.cpp
-index 43fb891..5aa6eba 100644
+index 43fb891..98e0167 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorDispatcher.cpp
 +++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorDispatcher.cpp
 @@ -187,6 +187,18 @@ bool UActorDispatcher::DestroyActor(FCarlaActor::IdType ActorId)
  
    const FString &Id = View->GetActorInfo()->Description.Id;
  
-+  // Read-only external dormant proxies (such as Mass ECS traffic/crowd mirrors
-+  // registered at >= DORMANT_ID_BASE) are owned by their external subsystem;
-+  // client cleanup loops over world.get_actors().filter("vehicle.*") must not
-+  // deregister them out from under the bridge.
-+  if (ActorId >= FActorRegistry::DORMANT_ID_BASE)
++  // Actorless external proxies (such as Mass ECS traffic/crowd mirrors
++  // registered at >= DORMANT_ID_BASE) are owned by their external subsystem
++  // (UCarlaEpisode::ExternalProxyHandler). An entry that was handed over to a
++  // real actor has a GetActor() and is destroyed like any other actor.
++  if (ActorId >= FActorRegistry::DORMANT_ID_BASE && View->GetActor() == nullptr)
 +  {
 +    UE_LOG(LogCarla, Verbose,
 +           TEXT("Ignoring DestroyActor on external dormant proxy %u ('%s')"),
@@ -510,7 +997,7 @@ index 43fb891..5aa6eba 100644
    AActor* Actor = View->GetActor();
    if(Actor)
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.cpp
-index 18dcdfd..43bc3bf 100644
+index 18dcdfd..cd38c2e 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.cpp
 +++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.cpp
 @@ -21,6 +21,8 @@
@@ -522,7 +1009,131 @@ index 18dcdfd..43bc3bf 100644
  
  static FCarlaActor::ActorType FActorRegistry_GetActorType(const AActor *Actor)
  {
-@@ -145,6 +147,49 @@ FCarlaActor* FActorRegistry::Register(AActor &Actor, FActorDescription Descripti
+@@ -68,11 +70,90 @@ FString CarlaGetRelevantTagAsString(const TSet<crp::CityObjectLabel> &SemanticTa
+   return TEXT("unknown");
+ }
+ 
++/// Add the description to the Unreal actor as TAGs.
++static void AddDescriptionTags(AActor &Actor, const FActorDescription &Description)
++{
++  for (const auto& Elem : Description.Variations)
++  {
++      const FString& Key = Elem.Key;
++      const FActorAttribute& Attribute = Elem.Value;
++
++      // Optional: You can use only the value, or a key-value combination as the tag
++      FString TagString = Key + TEXT(":") + Attribute.Value; // or just Attribute.Value
++      // FName asserts above NAME_SIZE (1024) characters; a lens lookup table
++      // ("lut" on the fisheye / rt_lens cameras) can be several thousand.
++      // The tag is informational, so keep a truncated prefix instead.
++      constexpr int32 MaxTagLength = 1000;
++      if (TagString.Len() > MaxTagLength)
++        TagString = TagString.Left(MaxTagLength) + TEXT("...");
++      Actor.Tags.Add(FName(*TagString));
++  }
++}
++
+ FCarlaActor* FActorRegistry::Register(AActor &Actor, FActorDescription Description, IdType DesiredId)
+ {
+ 
+   FCarlaActor* CarlaActor = FindCarlaActor(DesiredId);
+   bool IsDormant = CarlaActor && (CarlaActor->IsDormant());
++
++  // An actorless external proxy (see RegisterDormant) taken over by an actor of
++  // its own kind, as in a hand over (a stock vehicle for a vehicle proxy, a
++  // stock walker for a walker proxy), gets an active entry: the entry is
++  // replaced by one with the same id, the new description and the proxy's
++  // parent/children. Keeping the dormant entry would leave the proxy's
++  // description and state in place, and waking it up respawns from that
++  // description, which no actor factory knows. An actor of another kind is a
++  // helper and is bound to the dormant entry below, which keeps its type,
++  // description and state: the Mass bridge binds its STOP helper (an
++  // ATrafficLightBase without controller) to a TrafficSign entry and a
++  // pedestrian stand-in (a plain AActor) to a Walker entry. UnbindActor()
++  // detaches such a helper again.
++  if (IsDormant && DesiredId >= DORMANT_ID_BASE && CarlaActor->GetActor() == nullptr &&
++      FActorRegistry_GetActorType(&Actor) == CarlaActor->GetActorType())
++  {
++    if (Ids.Contains(&Actor))
++    {
++      UE_LOG(LogCarla, Warning,
++          TEXT("This actor's memory address is already registered, "
++               "either you forgot to deregister the actor "
++               "or the actor was garbage collected."));
++      const IdType StaleId = Ids[&Actor];
++      if (StaleId != DesiredId)
++      {
++        if (FCarlaActor* StaleActor = FindCarlaActor(StaleId))
++        {
++          StaleActor->TheActor = nullptr;
++        }
++        ActorDatabase.Remove(StaleId);
++        Actors.Remove(StaleId);
++      }
++    }
++
++    AddDescriptionTags(Actor, Description);
++
++    // Copy what must survive the replacement before the old entry is released.
++    const IdType ParentId = CarlaActor->GetParent();
++    const carla::rpc::AttachmentType Attachment = CarlaActor->GetAttachmentType();
++    const TArray<IdType> Children = CarlaActor->GetChildren();
++
++    TSharedPtr<FCarlaActor> View =
++        MakeCarlaActor(DesiredId, Actor, std::move(Description), crp::ActorState::Active);
++    View->SetParent(ParentId);
++    View->SetAttachmentType(Attachment);
++    for (const IdType ChildId : Children)
++    {
++      View->AddChildren(ChildId);
++    }
++
++    Actors.Add(DesiredId, &Actor);
++    Ids.Add(&Actor, DesiredId);
++    // Emplace replaces the TSharedPtr stored for DesiredId.
++    TSharedPtr<FCarlaActor>& Result = ActorDatabase.Emplace(DesiredId, MoveTemp(View));
++
++    check(static_cast<size_t>(Actors.Num()) == ActorDatabase.Num());
++    return Result.Get();
++  }
++
+   if(IsDormant)
+   {
+     CarlaActor->TheActor = &Actor;
+@@ -88,7 +169,8 @@ FCarlaActor* FActorRegistry::Register(AActor &Actor, FActorDescription Descripti
+     if (!Actors.Contains(DesiredId))
+     {
+       Id = DesiredId;
+-      if (ID_COUNTER < Id)
++      // Never let the ordinary counter reach the dormant range.
++      if (ID_COUNTER < Id && Id < DORMANT_ID_BASE)
+         ID_COUNTER = Id;
+     }
+   }
+@@ -120,21 +202,7 @@ FCarlaActor* FActorRegistry::Register(AActor &Actor, FActorDescription Descripti
+ 
+ // Add the actor description to the Unreal actor as TAGs
+ 
+-  for (const auto& Elem : Description.Variations)
+-  {
+-      const FString& Key = Elem.Key;
+-      const FActorAttribute& Attribute = Elem.Value;
+-
+-      // Optional: You can use only the value, or a key-value combination as the tag
+-      FString TagString = Key + TEXT(":") + Attribute.Value; // or just Attribute.Value
+-      // FName asserts above NAME_SIZE (1024) characters; a lens lookup table
+-      // ("lut" on the fisheye / rt_lens cameras) can be several thousand.
+-      // The tag is informational, so keep a truncated prefix instead.
+-      constexpr int32 MaxTagLength = 1000;
+-      if (TagString.Len() > MaxTagLength)
+-        TagString = TagString.Left(MaxTagLength) + TEXT("...");
+-      Actor.Tags.Add(FName(*TagString));
+-  }
++  AddDescriptionTags(Actor, Description);
+ 
+   TSharedPtr<FCarlaActor> View =
+       MakeCarlaActor(Id, Actor, std::move(Description), crp::ActorState::Active);
+@@ -145,6 +213,49 @@ FCarlaActor* FActorRegistry::Register(AActor &Actor, FActorDescription Descripti
    return Result.Get();
  }
  
@@ -572,7 +1183,7 @@ index 18dcdfd..43bc3bf 100644
  void FActorRegistry::Deregister(IdType Id)
  {
    FCarlaActor* CarlaActor = FindCarlaActor(Id);
-@@ -153,12 +198,12 @@ void FActorRegistry::Deregister(IdType Id)
+@@ -153,12 +264,12 @@ void FActorRegistry::Deregister(IdType Id)
  
    AActor *Actor = CarlaActor->GetActor();
  
@@ -587,8 +1198,32 @@ index 18dcdfd..43bc3bf 100644
    check(static_cast<size_t>(Actors.Num()) == ActorDatabase.Num());
  }
  
+@@ -170,6 +281,23 @@ void FActorRegistry::Deregister(AActor *Actor)
+   Deregister(CarlaActor->GetActorId());
+ }
+ 
++void FActorRegistry::UnbindActor(IdType Id)
++{
++  FCarlaActor* CarlaActor = FindCarlaActor(Id);
++  if (CarlaActor == nullptr)
++  {
++    return;
++  }
++  // Actors keeps the raw pointer; TheActor reads null once the actor is
++  // pending kill.
++  if (AActor** Bound = Actors.Find(Id); Bound != nullptr && *Bound != nullptr)
++  {
++    Ids.Remove(*Bound);
++  }
++  Actors.Add(Id, nullptr);
++  CarlaActor->TheActor = nullptr;
++}
++
+ TSharedPtr<FCarlaActor> FActorRegistry::MakeCarlaActor(
+     IdType Id,
+     AActor &Actor,
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.h b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.h
-index 4a86719..3e4a365 100644
+index 4a86719..dbb0220 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.h
 +++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorRegistry.h
 @@ -15,7 +15,12 @@
@@ -605,7 +1240,7 @@ index 4a86719..3e4a365 100644
  {
  public:
  
-@@ -39,6 +44,35 @@ public:
+@@ -39,10 +44,45 @@ public:
    /// @warning Undefined if an actor is registered more than once.
    FCarlaActor* Register(AActor &Actor, FActorDescription Description, IdType DesiredId = 0);
  
@@ -641,13 +1276,69 @@ index 4a86719..3e4a365 100644
    void Deregister(IdType Id);
  
    void Deregister(AActor *Actor);
-@@ -133,4 +167,6 @@ private:
+ 
++  /// Detach the AActor that Register() bound to the dormant entry @a Id and
++  /// keep the entry. The caller destroys the actor afterwards. The id maps are
++  /// cleared first, so a later actor at the same address cannot purge the
++  /// entry as stale.
++  void UnbindActor(IdType Id);
++
+   /// @}
+   // ===========================================================================
+   /// @name Look up functions
+@@ -133,4 +173,6 @@ private:
    DatabaseType ActorDatabase;
  
    static IdType ID_COUNTER;
 +
 +  static IdType DORMANT_ID_COUNTER;
  };
+diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/CarlaActor.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/CarlaActor.cpp
+index 526f272..b438f24 100644
+--- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/CarlaActor.cpp
++++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/CarlaActor.cpp
+@@ -1564,20 +1564,7 @@ ECarlaServerResponse FWalkerActor::SetWalkerState(
+     const FTransform& Transform,
+     carla::rpc::WalkerControl WalkerControl)
+ {
+-  FVector NewLocation = Transform.GetLocation();
+-  FVector CurrentLocation = GetActorGlobalLocation();
+-
+-  // adjust position up by half of capsule height 
+-  // (because in Unreal walker is centered at the capsule middle,
+-  // while Recast uses the bottom point)
+-  UCapsuleComponent* Capsule = Cast<UCapsuleComponent>(GetActor()->GetRootComponent());
+-  if (Capsule)
+-  {
+-    NewLocation.Z += Capsule->GetScaledCapsuleHalfHeight();
+-  }
+-
+   FTransform NewTransform = Transform;
+-  NewTransform.SetLocation(NewLocation);
+ 
+   if (IsDormant())
+   {
+@@ -1586,6 +1573,20 @@ ECarlaServerResponse FWalkerActor::SetWalkerState(
+   }
+   else
+   {
++    // adjust position up by half of capsule height
++    // (because in Unreal walker is centered at the capsule middle,
++    // while Recast uses the bottom point). Only an active walker has a
++    // capsule: a dormant one (including an actorless proxy) has no actor.
++    if (AActor* WalkerActor = GetActor())
++    {
++      if (UCapsuleComponent* Capsule = Cast<UCapsuleComponent>(WalkerActor->GetRootComponent()))
++      {
++        FVector NewLocation = Transform.GetLocation();
++        NewLocation.Z += Capsule->GetScaledCapsuleHalfHeight();
++        NewTransform.SetLocation(NewLocation);
++      }
++    }
++
+     auto * Walker = Cast<AWalkerBase>(GetActor());
+     if (Walker && !Walker->bAlive)
+     {
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/BlueprintLibary/MeshToLandscape.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/BlueprintLibary/MeshToLandscape.cpp
 index 082aef4..7024653 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/BlueprintLibary/MeshToLandscape.cpp
@@ -713,10 +1404,18 @@ index a9d39fd..cb85862 100644
    /// to already loaded Material Instances, which are used to apply on the roads
    UPROPERTY()
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.cpp
-index 8cf0ea1..0e57a02 100644
+index 8cf0ea1..8e1b301 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.cpp
 +++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.cpp
-@@ -31,6 +31,7 @@
+@@ -10,6 +10,7 @@
+ #include "Carla/Game/CarlaStatics.h"
+ #include "Carla/Sensor/Sensor.h"
+ #include "Carla/Util/BoundingBoxCalculator.h"
++#include "Carla/Util/CarlaStreamingWait.h"
+ #include "Carla/Util/RandomEngine.h"
+ 
+ #include "Carla/Vehicle/VehicleSpawnPoint.h"
+@@ -31,6 +32,7 @@
  #include "CollisionQueryParams.h"
  #include "Components/CapsuleComponent.h"
  #include "Engine/OverlapResult.h"
@@ -724,31 +1423,193 @@ index 8cf0ea1..0e57a02 100644
  #include "HAL/PlatformProcess.h"
  #include "Components/WorldPartitionStreamingSourceComponent.h"
  #include "WorldPartition/WorldPartition.h"
-@@ -665,10 +666,23 @@ TPair<EActorSpawnResultStatus, FCarlaActor*> UCarlaEpisode::SpawnActorWithInfo(
+@@ -630,6 +632,50 @@ bool UCarlaEpisode::IsWalkerInsideBuilding(const AWalkerBase &Walker) const
+   return false;
+ }
+ 
++// Streaming of actors spawned on a World Partition map (SpawnActorWithInfo).
++// File scope: a function-local static registers on the first spawn, so
++// -ExecCmds and console settings made before it were rejected as unknown.
++static TAutoConsoleVariable<float> CVarCarlaHeroStreamingRadiusCm(
++    TEXT("carla.Streaming.HeroRadiusCm"),
++    0.0f,
++    TEXT("Override World Partition streaming radius (in cm) for role_name=hero "
++         "vehicles when EpisodeSettings.TileStreamingDistance is at its 300000 cm "
++         "(3 km) default. 0 uses EpisodeSettings.TileStreamingDistance."),
++    ECVF_Default);
++// Physics drops the actor immediately, and a camera on the hero renders
++// whatever is resident on its first frame. One streaming update loads
++// only wp.Runtime.MaxLoadingStreamingCells (4) cells, so the single
++// BlockTillLevelStreamingCompleted this replaced left a new hero among
++// HLOD proxies, which carry no semantic label. On Big_City_LVL, the first
++// frame of a hero spawned 2.8 km from the spectator without the wait was
++// 69.8 % Unlabeled, and 1.7 % with the 150 m wait for a hero spawned
++// 3.7 km away (one spawn each). The source first covers only the wait
++// radius, so each blocking pass stays bounded, and grows to its full
++// radius afterwards; the remaining cells stream in over later frames.
++// Small_City_LVL, two spawn points each far from earlier spawns, first
++// segmentation frame: a 150 m wait took 0.4-0.5 s (0.0-0.4 % Unlabeled),
++// 300 m 0.7-1.8 s (0.1-0.6 %), and the former 1 km default 7.7-8.7 s
++// (0.0-0.1 %) and 14.7 s on the first spawn after startup, longer than
++// many client timeouts.
++static TAutoConsoleVariable<float> CVarCarlaHeroSpawnWaitRadiusCm(
++    TEXT("carla.Streaming.HeroSpawnWaitRadiusCm"),
++    15000.0f,
++    TEXT("Cells within this radius (cm) of a spawned hero are activated before the "
++         "spawn returns, capped by its streaming radius. 0 skips the wait."),
++    ECVF_Default);
++static TAutoConsoleVariable<float> CVarCarlaSpawnWaitRadiusCm(
++    TEXT("carla.Streaming.SpawnWaitRadiusCm"),
++    5000.0f,
++    TEXT("The same for every other vehicle and walker, which only needs the ground "
++         "under it. 0 skips the wait."),
++    ECVF_Default);
++static TAutoConsoleVariable<float> CVarCarlaSpawnWaitSeconds(
++    TEXT("carla.Streaming.SpawnWaitSeconds"),
++    4.0f,
++    TEXT("Time budget (s) of the spawn streaming wait. Keep it below the client's "
++         "RPC timeout."),
++    ECVF_Default);
++
+ TPair<EActorSpawnResultStatus, FCarlaActor*> UCarlaEpisode::SpawnActorWithInfo(
+     const FTransform &Transform,
+     FActorDescription thisActorDescription,
+@@ -665,28 +711,45 @@ TPair<EActorSpawnResultStatus, FCarlaActor*> UCarlaEpisode::SpawnActorWithInfo(
            thisActorDescription.Variations.Find("role_name");
        const bool bIsHero = Attribute && (Attribute->Value.Contains("hero") ||
                                           Attribute->Value.Contains("ego_vehicle"));
-+      static TAutoConsoleVariable<float> CVarCarlaHeroStreamingRadiusCm(
-+          TEXT("carla.Streaming.HeroRadiusCm"),
-+          0.0f,
-+          TEXT("Override World Partition streaming radius (in cm) for role_name=hero "
-+               "vehicles when EpisodeSettings.TileStreamingDistance is at its 300000 cm "
-+               "(3 km) default. 0 uses EpisodeSettings.TileStreamingDistance."),
-+          ECVF_Default);
 +      float HeroRadius = EpisodeSettings.TileStreamingDistance;
 +      const float OverrideRadius = CVarCarlaHeroStreamingRadiusCm.GetValueOnGameThread();
 +      if (OverrideRadius > 0.0f && FMath::IsNearlyEqual(HeroRadius, 300000.0f, 1.0f))
 +      {
 +        HeroRadius = OverrideRadius;
 +      }
++      const float FullRadius = bIsHero ? HeroRadius : 20000.0f;
++      const float WaitRadius = FMath::Min(FullRadius, FMath::Max(0.0f, bIsHero
++          ? CVarCarlaHeroSpawnWaitRadiusCm.GetValueOnGameThread()
++          : CVarCarlaSpawnWaitRadiusCm.GetValueOnGameThread()));
++
        auto* Source = NewObject<UWorldPartitionStreamingSourceComponent>(Actor);
        FStreamingSourceShape Shape;
        Shape.bUseGridLoadingRange = false;
 -      Shape.Radius = bIsHero ? EpisodeSettings.TileStreamingDistance : 20000.0f;
-+      Shape.Radius = bIsHero ? HeroRadius : 20000.0f;
++      Shape.Radius = WaitRadius > 0.0f ? WaitRadius : FullRadius;
        Source->Shapes.Add(Shape);
        Source->RegisterComponent();
  
+-      // Physics drops the actor immediately, but cells only stream during the
+-      // world partition subsystem update; run one update now and block until
+-      // the requested cells are resident so the actor never outruns its
+-      // ground.
+-      UWorldPartitionSubsystem* WPSubsystem =
+-          GetWorld()->GetSubsystem<UWorldPartitionSubsystem>();
+-      if (WPSubsystem != nullptr && !WPSubsystem->IsStreamingCompleted(Source))
++      carla_streaming::FStreamingWait Wait;
++      if (WaitRadius > 0.0f)
+       {
+-        WPSubsystem->OnUpdateStreamingState();
+-        GetWorld()->BlockTillLevelStreamingCompleted();
++        TArray<FWorldPartitionStreamingQuerySource> Queries;
++        FWorldPartitionStreamingQuerySource &Query =
++            Queries.Emplace_GetRef(Actor->GetActorLocation());
++        Query.Radius = WaitRadius;
++        Query.bUseGridLoadingRange = false;
++        Wait = carla_streaming::BlockUntilActivated(
++            *GetWorld(), Queries,
++            FMath::Max(0.0f, CVarCarlaSpawnWaitSeconds.GetValueOnGameThread()));
+       }
++      // The streaming update reads the shapes every time, so this takes
++      // effect on the next frame.
++      Source->Shapes[0].Radius = FullRadius;
+       UE_LOG(LogCarla, Log, TEXT(
+-          "WP streaming source on %s (role %s, radius %.0f cm): completed=%d"),
+-          *Actor->GetName(), Attribute ? *Attribute->Value : TEXT("none"), Shape.Radius,
+-          WPSubsystem ? WPSubsystem->IsStreamingCompleted(Source) : -1);
++          "WP streaming source on %s (role %s, radius %.0f cm): cells within %.0f m %s "
++          "after %d pass(es) in %.2f s (visible levels %d -> %d)"),
++          *Actor->GetName(), Attribute ? *Attribute->Value : TEXT("none"), FullRadius,
++          WaitRadius / 100.0f, Wait.bCompleted ? TEXT("activated") : TEXT("NOT activated"),
++          Wait.Passes, Wait.Seconds, Wait.VisibleBefore, Wait.VisibleAfter);
+ 
+       // A walker's cells can bring in a building on top of it: the navmesh
+       // covers the terrain under some building footprints, and the building's
+@@ -728,5 +791,22 @@ TPair<EActorSpawnResultStatus, FCarlaActor*> UCarlaEpisode::SpawnActorWithInfo(
+     }
+   }
+ 
++  // The registry replaced an external proxy by this actor: children attached
++  // to the proxy (sensors, walker AI controllers) were put to sleep because
++  // the proxy had no actor. Wake them now that the parent exists.
++  if (result.Key == EActorSpawnResultStatus::Success && result.Value != nullptr &&
++      DesiredId >= FActorRegistry::DORMANT_ID_BASE)
++  {
++    const TArray<FCarlaActor::IdType> Children = result.Value->GetChildren();
++    for (const FCarlaActor::IdType ChildId : Children)
++    {
++      const FCarlaActor *Child = FindCarlaActor(ChildId);
++      if (Child != nullptr && Child->IsDormant())
++      {
++        WakeActorUp(ChildId);
++      }
++    }
++  }
++
+   return result;
+ }
+diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.h b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.h
+index c5bb20a..f5cd8f3 100644
+--- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.h
++++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaEpisode.h
+@@ -37,6 +37,17 @@
+ 
+ class AWalkerBase;
+ 
++/// What an external owner of an actorless proxy is asked to do, see
++/// UCarlaEpisode::ExternalProxyHandler.
++enum class EProxyRequest : uint8
++{
++  /// Remove the proxy and whatever backs it outside CARLA.
++  Destroy,
++  /// Replace the proxy by a real actor (spawned with SpawnActorWithInfo and
++  /// the proxy's id) so a control call can act on it.
++  TakeControl
++};
++
+ /// A simulation episode.
+ ///
+ /// Each time the level is restarted a new episode is created.
+@@ -283,6 +294,14 @@ public:
+ 
+   bool DestroyActor(carla::rpc::ActorId ActorId)
+   {
++    // An actorless external proxy cannot be destroyed here: refuse before the
++    // recorder and frame data record a deletion that does not happen.
++    if (const FCarlaActor *Proxy = FindCarlaActor(ActorId);
++        Proxy != nullptr && ActorId >= FActorRegistry::DORMANT_ID_BASE &&
++        Proxy->GetActor() == nullptr)
++    {
++      return false;
++    }
+     if (bIsPrimaryServer)
+     {
+       GetFrameData().AddEvent(
+@@ -395,6 +414,16 @@ public:
+ 
+   bool bIsPrimaryServer = true;
+ 
++  /// Set by the owner of actorless proxies (FCarlaActor registered through
++  /// FActorRegistry::RegisterDormant with an id >= DORMANT_ID_BASE and no
++  /// AActor), for example the Mass bridge. The RPC handlers call it on the
++  /// game thread: Destroy before a proxy is destroyed, TakeControl before a
++  /// call that changes a proxy. The return value is true when the request was
++  /// carried out. For Destroy the handler removes the registry entry. For
++  /// TakeControl the registry entry is replaced by an active one with the same
++  /// id, so callers must look the actor up again.
++  TFunction<bool(FCarlaActor::IdType, EProxyRequest)> ExternalProxyHandler;
++
+ private:
+ 
+   friend class ACarlaGameModeBase;
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaGameModeBase.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaGameModeBase.cpp
 index 69a9648..a473869 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Game/CarlaGameModeBase.cpp
@@ -1832,10 +2693,55 @@ index 7b0d421..8697f3b 100644
  #include <map>
  #include <vector>
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Server/CarlaServer.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Server/CarlaServer.cpp
-index dd1eefe..1a27001 100644
+index dd1eefe..03c97bb 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Server/CarlaServer.cpp
 +++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Server/CarlaServer.cpp
-@@ -806,27 +806,40 @@ void FCarlaServer::FPimpl::BindActions()
+@@ -181,6 +181,44 @@ static AWalkerController *ResolveWalkerNavController(FCarlaActor *CarlaActor)
+   return Cast<AWalkerController>(Pawn->GetController());
+ }
+ 
++/// Look up the actor behind @a Id for a call that changes it.
++///
++/// An actorless external proxy (id >= DORMANT_ID_BASE, no AActor; see
++/// FActorRegistry::RegisterDormant) cannot take the change: the call would
++/// only write FActorData, which its owner overwrites every frame. When
++/// UCarlaEpisode::ExternalProxyHandler is set, the owner is asked to replace
++/// the proxy by a real actor (EProxyRequest::TakeControl). The same applies to
++/// a sleeping child of such a proxy (a controller.ai.walker handle, a sensor):
++/// its root proxy is handed over, which also wakes the child. The entry may be
++/// replaced, so the registry is queried again and the result can differ from
++/// an earlier lookup. A handler that declines leaves the entry unchanged.
++static FCarlaActor *ResolveForWrite(UCarlaEpisode *Episode, FCarlaActor::IdType Id)
++{
++  FCarlaActor *CarlaActor = Episode->FindCarlaActor(Id);
++  if (CarlaActor == nullptr || !Episode->ExternalProxyHandler ||
++      !CarlaActor->IsDormant() || CarlaActor->GetActor() != nullptr)
++  {
++    return CarlaActor;
++  }
++  FCarlaActor::IdType ProxyId = Id;
++  for (int32 Depth = 0; Depth < 8 && ProxyId < FActorRegistry::DORMANT_ID_BASE; ++Depth)
++  {
++    const FCarlaActor *Node = Episode->FindCarlaActor(ProxyId);
++    ProxyId = (Node != nullptr) ? Node->GetParent() : 0u;
++  }
++  if (ProxyId < FActorRegistry::DORMANT_ID_BASE)
++  {
++    return CarlaActor;
++  }
++  const FCarlaActor *Proxy = Episode->FindCarlaActor(ProxyId);
++  if (Proxy != nullptr && Proxy->IsDormant() && Proxy->GetActor() == nullptr &&
++      Episode->ExternalProxyHandler(ProxyId, EProxyRequest::TakeControl))
++  {
++    CarlaActor = Episode->FindCarlaActor(Id);
++  }
++  return CarlaActor;
++}
++
+ // =============================================================================
+ // -- FCarlaServer::FPimpl -----------------------------------------------
+ // =============================================================================
+@@ -806,27 +844,40 @@ void FCarlaServer::FPimpl::BindActions()
        }
      }
  
@@ -1883,8 +2789,524 @@ index dd1eefe..1a27001 100644
      }
  
      // Remove the start of the path until the content folder and put each file
+@@ -1266,7 +1317,7 @@ void FCarlaServer::FPimpl::BindActions()
+       RESPOND_ERROR("internal error: actor could not be spawned");
+     }
+ 
+-    FCarlaActor* ParentCarlaActor = Episode->FindCarlaActor(ParentId);
++    FCarlaActor* ParentCarlaActor = ResolveForWrite(Episode, ParentId);
+ 
+     if (!ParentCarlaActor)
+     {
+@@ -1308,6 +1359,20 @@ void FCarlaServer::FPimpl::BindActions()
+       RESPOND_ERROR("unable to destroy actor: not found");
+     }
+     UE_LOG(LogCarla, Log, TEXT("CarlaServer destroy_actor %d"), ActorId);
++    // Actorless external proxy: its owner removes it. Setting PendingKill
++    // first would leave a zombie entry that nothing deregisters when the
++    // owner declines, so a refusal answers an error and changes nothing.
++    if (ActorId >= FActorRegistry::DORMANT_ID_BASE && CarlaActor->GetActor() == nullptr)
++    {
++      if (Episode->ExternalProxyHandler &&
++          Episode->ExternalProxyHandler(ActorId, EProxyRequest::Destroy))
++      {
++        // Idempotent: the handler normally removed the entry already.
++        Episode->GetActorRegistry().Deregister(ActorId);
++        return true;
++      }
++      RESPOND_ERROR("unable to destroy actor: it is a read-only proxy of an external simulation (Mass traffic or crowd)");
++    }
+     std::optional<carla::streaming::detail::stream_id_type> SensorStreamId;
+     const ASensor *Sensor = Cast<ASensor>(CarlaActor->GetActor());
+     if (Sensor != nullptr && Episode->bIsPrimaryServer)
+@@ -1570,7 +1635,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1590,7 +1655,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1611,7 +1676,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1642,7 +1707,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1668,7 +1733,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1694,7 +1759,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1721,7 +1786,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1749,7 +1814,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1776,7 +1841,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1804,7 +1869,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1832,7 +1897,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1866,7 +1931,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1893,7 +1958,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1926,7 +1991,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -1952,7 +2017,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2283,7 +2348,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2309,7 +2374,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2336,7 +2401,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2362,7 +2427,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2389,7 +2454,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if(!CarlaActor){
+       return RespondError(
+           "set_wheel_steer_direction",
+@@ -2442,7 +2507,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if(!CarlaActor){
+       return RespondError(
+           "set_wheel_pitch_angle",
+@@ -2495,7 +2560,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if(!CarlaActor){
+       return RespondError(
+           "set_wheel_suspension_offset",
+@@ -2547,7 +2612,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if(!CarlaActor){
+       return RespondError(
+           "set_wheel_animation_override",
+@@ -2571,7 +2636,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2597,7 +2662,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2622,7 +2687,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2648,7 +2713,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2700,7 +2765,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2726,7 +2791,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2777,7 +2842,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2803,7 +2868,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2866,7 +2931,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -2944,7 +3009,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    auto *Controller = ResolveWalkerNavController(Episode->FindCarlaActor(ActorId));
++    auto *Controller = ResolveWalkerNavController(ResolveForWrite(Episode, ActorId));
+     return EnsureWalkerNavigationStarted(Episode, Controller);
+   };
+ 
+@@ -2954,7 +3019,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    auto *Controller = ResolveWalkerNavController(Episode->FindCarlaActor(ActorId));
++    auto *Controller = ResolveWalkerNavController(ResolveForWrite(Episode, ActorId));
+     if (!EnsureWalkerNavigationStarted(Episode, Controller))
+     {
+       return false;
+@@ -2975,7 +3040,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    auto *Controller = ResolveWalkerNavController(Episode->FindCarlaActor(ActorId));
++    auto *Controller = ResolveWalkerNavController(ResolveForWrite(Episode, ActorId));
+     constexpr float MeterToCentimeter = 100.0f;
+     return (Controller != nullptr) &&
+         Controller->SetNavMaxSpeed(MeterToCentimeter * SpeedMPerSec);
+@@ -2985,7 +3050,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    auto *Controller = ResolveWalkerNavController(Episode->FindCarlaActor(ActorId));
++    auto *Controller = ResolveWalkerNavController(ResolveForWrite(Episode, ActorId));
+     return (Controller != nullptr) && Controller->StopNavigation();
+   };
+ 
+@@ -3013,7 +3078,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -3039,7 +3104,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -3066,7 +3131,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+   {
+     REQUIRE_CARLA_EPISODE();
+     REQUIRE_PRIMARY_SERVER();
+-    FCarlaActor* CarlaActor = Episode->FindCarlaActor(ActorId);
++    FCarlaActor* CarlaActor = ResolveForWrite(Episode, ActorId);
+     if (!CarlaActor)
+     {
+       return RespondError(
+@@ -4023,7 +4088,7 @@ BIND_SYNC(is_sensor_enabled_for_ros) << [this](carla::streaming::detail::stream_
+       UEStartLocation = LargeMap->GlobalToLocalLocation(UEStartLocation);
+       UEEndLocation = LargeMap->GlobalToLocalLocation(UEEndLocation);
+     }
+-    return URayTracer::CastRay(StartLocation, EndLocation, World);
++    return URayTracer::CastRay(UEStartLocation, UEEndLocation, World);
+   };
+ 
+   BIND_SYNC(get_actor_name) << [this](
+diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightBase.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightBase.cpp
+index e5024e7..1b1f39e 100644
+--- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightBase.cpp
++++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightBase.cpp
+@@ -97,13 +97,21 @@ void ATrafficLightBase::UnNotifyWheeledVehicle(ACarlaWheeledVehicle *Vehicle)
+   }
+ }
+ 
++// A light whose OpenDRIVE controller lists no junction (ATrafficLightManager
++// returns before assigning one) or one spawned outside ATrafficLightManager has
++// a component without controller and group. WorldObserver streams zeroed
++// timings for such a light; these accessors do the same instead of asserting
++// when the recorder or a secondary server reads every light.
+ void ATrafficLightBase::SetGreenTime(float InGreenTime)
+ {
+   if(TrafficLightComponent)
+   {
+     UTrafficLightController* TrafficLightController =
+         TrafficLightComponent->GetController();
+-    check(TrafficLightController)
++    if (TrafficLightController == nullptr)
++    {
++      return;
++    }
+     TrafficLightController->SetGreenTime(InGreenTime);
+     AddTimeToRecorder();
+   }
+@@ -114,8 +122,7 @@ float ATrafficLightBase::GetGreenTime() const
+   if (TrafficLightComponent)
+   {
+     auto* Controller = TrafficLightComponent->GetController();
+-    check(Controller);
+-    return Controller->GetGreenTime();
++    return Controller != nullptr ? Controller->GetGreenTime() : 0.0f;
+   }
+   else
+   {
+@@ -129,7 +136,10 @@ void ATrafficLightBase::SetYellowTime(float InYellowTime)
+   {
+     UTrafficLightController* TrafficLightController =
+       TrafficLightComponent->GetController();
+-    check(TrafficLightController)
++    if (TrafficLightController == nullptr)
++    {
++      return;
++    }
+     TrafficLightController->SetYellowTime(InYellowTime);
+     AddTimeToRecorder();
+   }
+@@ -140,8 +150,7 @@ float ATrafficLightBase::GetYellowTime() const
+   if (TrafficLightComponent)
+   {
+     auto* Controller = TrafficLightComponent->GetController();
+-    check(Controller);
+-    return Controller->GetYellowTime();
++    return Controller != nullptr ? Controller->GetYellowTime() : 0.0f;
+   }
+   else
+   {
+@@ -155,7 +164,10 @@ void ATrafficLightBase::SetRedTime(float InRedTime)
+   {
+     UTrafficLightController* TrafficLightController =
+       TrafficLightComponent->GetController();
+-    check(TrafficLightController)
++    if (TrafficLightController == nullptr)
++    {
++      return;
++    }
+     TrafficLightController->SetRedTime(InRedTime);
+     AddTimeToRecorder();
+   }
+@@ -166,8 +178,7 @@ float ATrafficLightBase::GetRedTime() const
+   if (TrafficLightComponent)
+   {
+     auto* Controller = TrafficLightComponent->GetController();
+-    check(Controller);
+-    return Controller->GetRedTime();
++    return Controller != nullptr ? Controller->GetRedTime() : 0.0f;
+   }
+   else
+   {
+@@ -180,8 +191,7 @@ float ATrafficLightBase::GetElapsedTime() const
+   if (TrafficLightComponent)
+   {
+     auto* Controller = TrafficLightComponent->GetController();
+-    check(Controller);
+-    return Controller->GetElapsedTime();
++    return Controller != nullptr ? Controller->GetElapsedTime() : 0.0f;
+   }
+   else
+   {
+@@ -194,8 +204,10 @@ void ATrafficLightBase::SetElapsedTime(float InElapsedTime)
+   if (TrafficLightComponent)
+   {
+     auto* Controller = TrafficLightComponent->GetController();
+-    check(Controller);
+-    return Controller->SetElapsedTime(InElapsedTime);
++    if (Controller != nullptr)
++    {
++      Controller->SetElapsedTime(InElapsedTime);
++    }
+   }
+ }
+ 
+@@ -212,8 +224,7 @@ bool ATrafficLightBase::GetTimeIsFrozen() const
+   if(TrafficLightComponent)
+   {
+     auto* Group = TrafficLightComponent->GetGroup();
+-    check(Group);
+-    return Group->IsFrozen();
++    return Group != nullptr && Group->IsFrozen();
+   }
+   return false;
+ }
+@@ -235,7 +246,10 @@ TArray<ATrafficLightBase *> ATrafficLightBase::GetGroupTrafficLights() const
+     TArray<ATrafficLightBase *> result;
+ 
+     ATrafficLightGroup* Group = TrafficLightComponent->GetGroup();
+-    check(Group)
++    if (Group == nullptr)
++    {
++      return result;
++    }
+ 
+     for(auto& Controller : Group->GetControllers())
+     {
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightManager.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightManager.cpp
-index c68afca..037fbf7 100644
+index c68afca..6ebcc6a 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightManager.cpp
 +++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightManager.cpp
 @@ -17,11 +17,9 @@
@@ -2109,6 +3531,17 @@ index c68afca..037fbf7 100644
    ACarlaGameModeBase *GM = UCarlaStatics::GetGameMode(GetWorld());
    check(GM);
  
+@@ -1043,6 +1004,10 @@ void ATrafficLightManager::SpawnSignals()
+           SpawnLocation,
+           SpawnRotation,
+           SpawnParams);
++      // The actor's type id (traffic.speed_limit.<km/h>) comes from its TrafficSignState,
++      // which the plate blueprint sets for its own plate, not for this signal. Set the
++      // OpenDRIVE limit; UCarlaEpisode registers the signs after SpawnSignals.
++      TrafficSign->SetSpeedLimitKmh(FCString::Atoi(*FString(Signal->GetSubtype().c_str())));
+ 
+       USpeedLimitComponent *SignComponent =
+           NewObject<USpeedLimitComponent>(TrafficSign);
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightManager.h b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightManager.h
 index 1fffca8..56b0df6 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Traffic/TrafficLightManager.h
@@ -2169,6 +3602,94 @@ index c1f7864..310768f 100644
  
      constexpr float ZOffsetSignToGround = 0.5f;
      for (const FHitResult &HitResult : HitResults)
+diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/CarlaStreamingWait.h b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/CarlaStreamingWait.h
+new file mode 100644
+index 0000000..9733c8c
+--- /dev/null
++++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/CarlaStreamingWait.h
+@@ -0,0 +1,82 @@
++// Copyright (c) 2026 Computer Vision Center (CVC) at the Universitat Autonoma
++// de Barcelona (UAB).
++//
++// This work is licensed under the terms of the MIT license.
++// For a copy, see <https://opensource.org/licenses/MIT>.
++
++#pragma once
++
++#include <util/ue-header-guard-begin.h>
++#include "Engine/LevelStreaming.h"
++#include "Engine/World.h"
++#include "HAL/PlatformTime.h"
++#include "WorldPartition/WorldPartitionRuntimeCell.h"
++#include "WorldPartition/WorldPartitionStreamingSource.h"
++#include "WorldPartition/WorldPartitionSubsystem.h"
++#include <util/ue-header-guard-end.h>
++
++namespace carla_streaming
++{
++  struct FStreamingWait
++  {
++    bool bCompleted = true;
++    int32 Passes = 0;
++    double Seconds = 0.0;
++    int32 VisibleBefore = 0;
++    int32 VisibleAfter = 0;
++  };
++
++  inline int32 CountVisibleStreamingLevels(const UWorld &World)
++  {
++    int32 Count = 0;
++    for (const ULevelStreaming *Level : World.GetStreamingLevels())
++    {
++      if (Level != nullptr && Level->IsLevelVisible())
++      {
++        ++Count;
++      }
++    }
++    return Count;
++  }
++
++  /// Blocks the game thread until the World Partition cells that intersect
++  /// Queries are activated, BudgetSeconds pass, or three passes in a row add no
++  /// visible level. A streaming source must already request those cells.
++  ///
++  /// Outside UWorld::BlockTillLevelStreamingCompleted a streaming update starts
++  /// at most wp.Runtime.MaxLoadingStreamingCells (4) cell loads. Inside it the
++  /// update has no cap and FastGeo finishes its render state, so it is the call
++  /// to repeat. The budget is checked between passes, so keep the requesting
++  /// source no larger than the queries.
++  inline FStreamingWait BlockUntilActivated(
++      UWorld &World,
++      const TArray<FWorldPartitionStreamingQuerySource> &Queries,
++      double BudgetSeconds)
++  {
++    FStreamingWait Wait;
++    UWorldPartitionSubsystem *Subsystem = World.GetSubsystem<UWorldPartitionSubsystem>();
++    if (Subsystem == nullptr || Queries.IsEmpty() || World.GetWorldPartition() == nullptr)
++    {
++      return Wait;
++    }
++    const double Start = FPlatformTime::Seconds();
++    Wait.VisibleBefore = CountVisibleStreamingLevels(World);
++    Wait.VisibleAfter = Wait.VisibleBefore;
++    Wait.bCompleted = Subsystem->IsStreamingCompleted(
++        EWorldPartitionRuntimeCellState::Activated, Queries, false);
++    int32 Stalled = 0;
++    while (!Wait.bCompleted && Stalled < 3 &&
++           FPlatformTime::Seconds() - Start < BudgetSeconds)
++    {
++      World.BlockTillLevelStreamingCompleted();
++      ++Wait.Passes;
++      const int32 Visible = CountVisibleStreamingLevels(World);
++      Stalled = (Visible == Wait.VisibleAfter) ? Stalled + 1 : 0;
++      Wait.VisibleAfter = Visible;
++      Wait.bCompleted = Subsystem->IsStreamingCompleted(
++          EWorldPartitionRuntimeCellState::Activated, Queries, false);
++    }
++    Wait.Seconds = FPlatformTime::Seconds() - Start;
++    return Wait;
++  }
++}
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/CarlaTraceChannels.h b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/CarlaTraceChannels.h
 new file mode 100644
 index 0000000..d9751a0
@@ -2267,10 +3788,10 @@ index 0000000..d9751a0
 +  }
 +}
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.cpp
-index 29459c7..e8e6d28 100644
+index 29459c7..aa3d816 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.cpp
 +++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.cpp
-@@ -8,6 +8,7 @@
+@@ -8,28 +8,50 @@
  #include "Carla.h"
  #include "Carla/Game/CarlaStatics.h"
  #include "Carla/Game/Tagger.h"
@@ -2278,7 +3799,35 @@ index 29459c7..e8e6d28 100644
  
  
  namespace crp = carla::rpc;
-@@ -20,16 +21,14 @@ std::vector<crp::LabelledPoint> URayTracer::CastRay(
+ 
++namespace
++{
++  // Set and called on the game thread only.
++  URayTracer::FPreTraceHook GPreTraceHook;
++
++  void RunPreTraceHook(UWorld *World, const FVector &Start, const FVector &End)
++  {
++    if (GPreTraceHook && World != nullptr && IsInGameThread())
++    {
++      GPreTraceHook(World, Start, End);
++    }
++  }
++}
++
++void URayTracer::SetPreTraceHook(FPreTraceHook Hook)
++{
++  check(IsInGameThread());
++  GPreTraceHook = MoveTemp(Hook);
++  UE_LOG(LogCarla, Log, TEXT("RayTracer: pre-trace hook %s"),
++         GPreTraceHook ? TEXT("installed") : TEXT("cleared"));
++}
++
+ std::vector<crp::LabelledPoint> URayTracer::CastRay(
+     FVector StartLocation, FVector EndLocation, UWorld * World)
+ {
++  RunPreTraceHook(World, StartLocation, EndLocation);
+   TArray<FHitResult> OutHits;
+   World->LineTraceMultiByChannel(
        OutHits,
        StartLocation,
        EndLocation,
@@ -2297,7 +3846,13 @@ index 29459c7..e8e6d28 100644
  
      FVector UELocation = Hit.Location;
      ACarlaGameModeBase* GameMode = UCarlaStatics::GetGameMode(World);
-@@ -51,15 +50,13 @@ std::pair<bool, crp::LabelledPoint> URayTracer::ProjectPoint(
+@@ -46,20 +68,19 @@ std::vector<crp::LabelledPoint> URayTracer::CastRay(
+ std::pair<bool, crp::LabelledPoint> URayTracer::ProjectPoint(
+     FVector StartLocation, FVector Direction, float MaxDistance, UWorld * World)
+ {
++  RunPreTraceHook(World, StartLocation, StartLocation + Direction.GetSafeNormal() * MaxDistance);
+   FHitResult Hit;
+   bool bDidHit = World->LineTraceSingleByChannel(
        Hit,
        StartLocation,
        StartLocation + Direction.GetSafeNormal() * MaxDistance,
@@ -2315,6 +3870,21 @@ index 29459c7..e8e6d28 100644
  
      FVector UELocation = Hit.Location;
      ACarlaGameModeBase* GameMode = UCarlaStatics::GetGameMode(World);
+diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.h b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.h
+index 5d353e2..abf0487 100644
+--- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.h
++++ b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Util/RayTracer.h
+@@ -34,4 +34,10 @@ public:
+   static std::pair<bool, carla::rpc::LabelledPoint> ProjectPoint(
+       FVector StartLocation, FVector Direction, float MaxDistance, UWorld * World);
+ 
++  /// Called on the game thread before every CastRay and ProjectPoint trace with
++  /// the traced segment in UE coordinates, so a plugin can stream World
++  /// Partition cells along it. Pass an empty function to clear it.
++  using FPreTraceHook = TFunction<void(UWorld *, const FVector &, const FVector &)>;
++  static void SetPreTraceHook(FPreTraceHook Hook);
++
+ };
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Vehicle/MovementComponents/ChronoMovementComponent.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Vehicle/MovementComponents/ChronoMovementComponent.cpp
 index d5e9a8d..dc0bc2f 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Vehicle/MovementComponents/ChronoMovementComponent.cpp
