@@ -522,35 +522,119 @@ def walkable_islands(obj):
     return len(sizes), (max(sizes) / sum(sizes) if sizes else 0.0)
 
 
-def carriageway_edges(road, lane_type="driving"):
-    """(laneOffset, width of the left lanes, width of the right lanes), or None.
+def _cubic(el, ds):
+    a, b, c, d = (float(el.get(k, 0.0)) for k in "abcd")
+    return a + ds * (b + ds * (c + ds * d))
+
+
+def constant_carriageway(road) -> bool:
+    """True if the road's lanes and laneOffset do not change along s: one
+    laneSection, at most one laneOffset record and one width record per lane,
+    each with b = c = d = 0. A pocket road fails this even with one section,
+    because its pocket lane's width is a cubic."""
+    lanes = road.find("lanes")
+    if lanes is None:
+        return True
+    secs = lanes.findall("laneSection")
+    recs = lanes.findall("laneOffset")
+    if len(secs) > 1 or len(recs) > 1:
+        return False
+    for sec in secs:
+        for lane in sec.findall("left/lane") + sec.findall("right/lane"):
+            ws = lane.findall("width")
+            if len(ws) > 1:
+                return False
+            recs += ws
+    return all(float(r.get(k, 0.0)) == 0.0 for r in recs for k in "bcd")
+
+
+def edges_at(road, s, lane_type="driving"):
+    """(laneOffset, width of the left lanes, width of the right lanes) at road
+    position `s`, or None if no lane of `lane_type` has width there.
 
     OpenDRIVE lane t grows to the left, so the surface spans
     [offset - right_w, offset + left_w] about the reference line. Summing both
     sides into one width - as an earlier version did - is only right for the
     one-sided roads ZoneGraph happens to emit, and puts the sidewalk inside the
     carriageway on any road that has lanes on both sides. Only lanes of
-    `lane_type` count.
+    `lane_type` count. The laneSection, width records and laneOffset record in
+    force at s are evaluated as full cubics: a lane that opens or closes (see
+    roadnetwork_to_xodr.emit_pocket_lanes) changes width along s, in one
+    laneSection or several. This is the only place widths are read.
     """
-    ls = road.find("lanes/laneSection")
-    if ls is None:
+    e = _edges_raw(road, s, lane_type)
+    if e is None or (e[1] <= 0.0 and e[2] <= 0.0):
         return None
+    return e
+
+
+def _edges_raw(road, s, lane_type):
+    lanes = road.find("lanes")
+    secs = lanes.findall("laneSection") if lanes is not None else []
+    if not secs:
+        return None
+    sec = secs[0]
+    for cand in secs:
+        if float(cand.get("s", 0.0)) <= s + 1e-6:
+            sec = cand
+    s_sec = float(sec.get("s", 0.0))
 
     def side_width(tag):
         total = 0.0
-        for lane in ls.findall(f"{tag}/lane"):
+        for lane in sec.findall(f"{tag}/lane"):
             if lane.get("type") != lane_type:
                 continue
-            w = lane.find("width")
-            total += float(w.get("a")) if w is not None else 3.5
+            recs = lane.findall("width")
+            if not recs:
+                total += 3.5
+                continue
+            rec = recs[0]
+            for r in recs:
+                if s_sec + float(r.get("sOffset", 0.0)) <= s + 1e-6:
+                    rec = r
+            total += max(0.0, _cubic(rec, max(0.0, s - s_sec - float(rec.get("sOffset", 0.0)))))
         return total
 
     left_w, right_w = side_width("left"), side_width("right")
-    if left_w <= 0.0 and right_w <= 0.0:
-        return None
-    lo = road.find("lanes/laneOffset")
-    offset = float(lo.get("a")) if lo is not None else 0.0
+    offs = lanes.findall("laneOffset")
+    offset = 0.0
+    if offs:
+        rec = offs[0]
+        for o in offs:
+            if float(o.get("s", 0.0)) <= s + 1e-6:
+                rec = o
+        offset = _cubic(rec, max(0.0, s - float(rec.get("s", 0.0))))
     return offset, left_w, right_w
+
+
+def carriageway_edge_fns(road, lane_type="driving"):
+    """(left_edge, right_edge) lateral offsets of the carriageway, or None.
+
+    A road whose lanes and laneOffset are constant along s returns constants.
+    Any other road returns functions of s: several laneSections, or one whose
+    widths are cubics (a pocket that tapers over its whole road). The ribbon
+    and the sidewalk beside it then follow a lane that opens or closes instead
+    of the width at s = 0. Where no lane of `lane_type` exists the two edges
+    meet at the laneOffset.
+    """
+    if constant_carriageway(road):
+        e = edges_at(road, 0.0, lane_type)
+        if e is None:
+            return None
+        offset, left_w, right_w = e
+        return offset + left_w, offset - right_w
+    if all(edges_at(road, float(sec.get("s", 0.0)), lane_type) is None
+           for sec in road.findall("lanes/laneSection")):
+        return None
+
+    def left(s):
+        offset, left_w, _ = _edges_raw(road, s, lane_type)
+        return offset + left_w
+
+    def right(s):
+        offset, _, right_w = _edges_raw(road, s, lane_type)
+        return offset - right_w
+    return left, right
 
 
 class ObjWriter:
@@ -626,8 +710,10 @@ def road_ribbon(road, step, t_inner, t_outer):
         for (x, y, hdg, ds) in geom_points(g, step):
             z = elevation(gs + ds)
             nx, ny = -math.sin(hdg), math.cos(hdg)
-            inner = (x + nx * t_inner, y + ny * t_inner, z)
-            outer = (x + nx * t_outer, y + ny * t_outer, z)
+            ti = t_inner(gs + ds) if callable(t_inner) else t_inner
+            to = t_outer(gs + ds) if callable(t_outer) else t_outer
+            inner = (x + nx * ti, y + ny * ti, z)
+            outer = (x + nx * to, y + ny * to, z)
             if prev is not None:
                 yield prev[0], inner, outer, prev[1]
             prev = (inner, outer)
@@ -645,16 +731,16 @@ def build(root, step=2.0, verbose=False, sidewalk_width=SIDEWALK_WIDTH,
     n_roads = 0
     meshed = []
     for road in root.findall("road"):
-        edges = carriageway_edges(road)
+        edges = carriageway_edge_fns(road)
         if edges is None:
             continue
-        offset, left_w, right_w = edges
+        left_edge, right_edge = edges
         # Emitting one ribbon per road rather than per lane keeps the triangle
         # count sane; Recast wants a surface, not lane fidelity.
-        for quad in road_ribbon(road, step, offset + left_w, offset - right_w):
+        for quad in road_ribbon(road, step, left_edge, right_edge):
             obj.add_quad(*quad)
             road_quads.append(quad)
-        meshed.append((road, offset, left_w, right_w))
+        meshed.append((road, left_edge, right_edge))
         n_roads += 1
     mark_quads(road_cells, road_quads)
 
@@ -665,7 +751,7 @@ def build(root, step=2.0, verbose=False, sidewalk_width=SIDEWALK_WIDTH,
     zg_sidewalks = extract_zonegraph_sidewalk_lanes(zonegraph_doc) if zonegraph_doc else []
     measured = []
     for road in root.findall("road"):
-        edges = carriageway_edges(road, "sidewalk")
+        edges = carriageway_edge_fns(road, "sidewalk")
         if edges is not None:
             measured.append((road, edges))
     synthesise = sidewalk_width > 0.0 and not measured and not zg_sidewalks
@@ -693,12 +779,12 @@ def build(root, step=2.0, verbose=False, sidewalk_width=SIDEWALK_WIDTH,
                 obj.add_quad(prev[0], cur[0], cur[1], prev[1])
                 n_sw_measured += 1
             prev = cur
-    for road, (offset, left_w, right_w) in measured:
-        for quad in road_ribbon(road, step, offset + left_w, offset - right_w):
+    for road, (left_edge, right_edge) in measured:
+        for quad in road_ribbon(road, step, left_edge, right_edge):
             obj.add_quad(*quad)
             n_sw_measured += 1
     if synthesise:
-        for road, offset, left_w, right_w in meshed:
+        for road, left_edge, right_edge in meshed:
             # Connecting roads get kerbside strips only (CORNER_SEARCH): the
             # corner a right turn wraps. Streets get the full outward march,
             # and run on into the junction at their ends (run_on).
@@ -712,15 +798,15 @@ def build(root, step=2.0, verbose=False, sidewalk_width=SIDEWALK_WIDTH,
             at_junction = ((False, False) if in_junction or not corners else
                            (_meets_junction(road, "predecessor"),
                             _meets_junction(road, "successor")))
-            for edge, direction in ((offset + left_w, +1.0),
-                                    (offset - right_w, -1.0)):
+            for edge, direction in ((left_edge, +1.0), (right_edge, -1.0)):
                 samples = []
                 for g in road.findall("planView/geometry"):
                     gs = float(g.get("s", 0.0))
                     for (x, y, hdg, ds) in geom_points(g, step):
                         z = elevation(gs + ds)
                         nx, ny = -math.sin(hdg), math.cos(hdg)
-                        t = clear_offset(road_cells, x, y, nx, ny, edge,
+                        t = clear_offset(road_cells, x, y, nx, ny,
+                                         edge(gs + ds) if callable(edge) else edge,
                                          direction, sidewalk_width, search)
                         if t is None and not in_junction:
                             n_sw_dropped += 1
@@ -1018,6 +1104,31 @@ def selftest() -> int:
         fails.append(f"a sidewalk lane should be meshed as {ribbon} sidewalk quads with "
                      f"none synthesised; got {n_sw_m} quads, {n_roads_m} road(s) meshed")
 
+    # A pocket whose taper spans its whole road has ONE laneSection: lane -2
+    # opens from 0 to 4 m over 100 m (width cubic), laneOffset +2. The ribbon
+    # must follow it: right edge t = -2 at s = 0 and t = -6 at s = 100.
+    c1, d1 = 3 * 4.0 / 100.0 ** 2, -2 * 4.0 / 100.0 ** 3
+    pocket_road = ET.fromstring(f"""
+      <road name="p" length="100.0" id="1" junction="-1">
+        <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="100.0">
+          <paramPoly3 aU="0.0" bU="100.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <lanes><laneOffset s="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          <laneSection s="0.0"><right>
+            <lane id="-1" type="driving" level="false">
+              <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane>
+            <lane id="-2" type="driving" level="false">
+              <width sOffset="0.0" a="0.0" b="0.0" c="{c1}" d="{d1}"/></lane>
+          </right></laneSection>
+        </lanes>
+      </road>""")
+    edges = carriageway_edge_fns(pocket_road)
+    right = [edges[1](s) if callable(edges[1]) else edges[1] for s in (0.0, 100.0)]
+    ys = [min(q[1] for q in quad) for quad in road_ribbon(pocket_road, 5.0, *edges)]
+    if any(abs(a - b) > 1e-6 for a, b in zip(right, (-2.0, -6.0))) or abs(min(ys) + 6.0) > 1e-6:
+        fails.append(f"single-section pocket road: right edge {right} at s=0/100 and ribbon "
+                     f"minimum y {min(ys):.3f}, expected -2/-6 and -6")
+
     # numpy only changes how fast the occupancy grid is filled, never what is
     # in it: the twin fixture must come out identical without it.
     global np
@@ -1038,13 +1149,12 @@ def selftest() -> int:
             fails.append(f"island counts disagree: grid labelling {fast}, "
                          f"pure Python {slow}")
 
-    import io as _io
     import os
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         p = os.path.join(td, "t.obj")
         obj.write(p)
-        text = _io.open(p, encoding="utf-8").read()
+        text = open(p, encoding="utf-8").read()
     vlines = [l for l in text.splitlines() if l.startswith("v ")]
     flines = [l for l in text.splitlines() if l.startswith("f ")]
     if not vlines:

@@ -6,6 +6,7 @@
 #include "CarlaParkedVehiclesAndStreamingSubsystem.h"
 
 #include "CarlaCitySampleLog.h"
+#include "CarlaFastGeoTagger.h"
 
 #include "Carla/Actor/ActorInfo.h"
 #include "Carla/Actor/ActorRegistry.h"
@@ -16,6 +17,8 @@
 #include "Carla/Util/BoundingBox.h"
 #include "Carla/Util/EnvironmentObject.h"
 #include "Carla/Util/ObjectRegister.h"
+#include "Carla/Util/CarlaStreamingWait.h"
+#include "Carla/Util/RayTracer.h"
 
 #include "Components/WorldPartitionStreamingSourceComponent.h"
 #include "Engine/StaticMesh.h"
@@ -23,6 +26,9 @@
 #include "HAL/IConsoleManager.h"
 #include "Hash/CityHash.h"
 #include "UObject/UnrealType.h"
+#include "WorldPartition/WorldPartition.h"
+#include "WorldPartition/WorldPartitionRuntimeCell.h"
+#include "WorldPartition/WorldPartitionSubsystem.h"
 
 #include "Mass/EntityFragments.h"
 #include "MassCommonFragments.h"
@@ -45,6 +51,36 @@ namespace
            "returns every Epic parked car regardless of camera distance.\n"
            "  0: off\n"
            "  1: on (default)"),
+      ECVF_Default);
+
+  static TAutoConsoleVariable<int32> CVarCarlaRayAutoStream(
+      TEXT("carla.Streaming.RayAutoStream"),
+      1,
+      TEXT("Stream the World Partition cells along each world.cast_ray() and ground_projection() "
+           "segment, and wait until they are active, before tracing. Without it a ray outside the "
+           "streamed area passes through unloaded space.\n"
+           "  1: stream along rays (default)\n"
+           "  0: trace only what is streamed"),
+      ECVF_Default);
+
+  static TAutoConsoleVariable<float> CVarCarlaRayStreamRadiusCm(
+      TEXT("carla.Streaming.RayStreamRadiusCm"),
+      6400.0f,
+      TEXT("Radius of the streaming circles placed along a ray, one every radius (default 6400 cm)."),
+      ECVF_Default);
+
+  static TAutoConsoleVariable<float> CVarCarlaRayStreamWaitSeconds(
+      TEXT("carla.Streaming.RayStreamWaitSeconds"),
+      4.0f,
+      TEXT("Time budget (s) for activating the cells along a ray before it is traced (default 4). "
+           "Keep it below the client's RPC timeout."),
+      ECVF_Default);
+
+  static TAutoConsoleVariable<float> CVarCarlaRayStreamKeepSeconds(
+      TEXT("carla.Streaming.RayStreamKeepSeconds"),
+      30.0f,
+      TEXT("Seconds the cells streamed for a ray stay loaded (default 30), so repeated rays over "
+           "the same area do not wait again."),
       ECVF_Default);
 
   static TAutoConsoleVariable<float> CVarCarlaStreamingAnchorRadiusCm(
@@ -149,6 +185,18 @@ void UCarlaParkedVehiclesAndStreamingSubsystem::Initialize(FSubsystemCollectionB
                         ClearConsoleStreamingPins();
                     }),
                 ECVF_Default);
+
+            URayTracer::SetPreTraceHook(
+                [WeakThis = TWeakObjectPtr<UCarlaParkedVehiclesAndStreamingSubsystem>(this)](
+                    UWorld *TraceWorld, const FVector &Start, const FVector &End)
+                {
+                    UCarlaParkedVehiclesAndStreamingSubsystem *Self = WeakThis.Get();
+                    if (Self != nullptr && Self->GetWorld() == TraceWorld)
+                    {
+                        Self->StreamAlongSegment(TraceWorld, Start, End);
+                    }
+                });
+            bRayHookInstalled = true;
         }
     }
 }
@@ -167,6 +215,19 @@ void UCarlaParkedVehiclesAndStreamingSubsystem::Deinitialize()
     }
 
     ClearConsoleStreamingPins();
+    if (bRayHookInstalled)
+    {
+        URayTracer::SetPreTraceHook(nullptr);
+        bRayHookInstalled = false;
+    }
+    for (const FRayPin &Pin : RayPins)
+    {
+        if (AActor *PinActor = Pin.Actor.Get())
+        {
+            PinActor->Destroy();
+        }
+    }
+    RayPins.Reset();
     AttachedAnchorComponents.Reset();
     ParkedMeshShapeCache.Reset();
     LastPublishedParkedCount = -1;
@@ -229,6 +290,89 @@ void UCarlaParkedVehiclesAndStreamingSubsystem::AddConsoleStreamingPin(
     UE_LOG(LogCarlaCitySample, Log,
            TEXT("CarlaStreaming: pinned World Partition source at (%.0f, %.0f, %.0f) cm (radius %.0f cm)"),
            WorldLocationCm.X, WorldLocationCm.Y, WorldLocationCm.Z, RadiusCm);
+}
+
+void UCarlaParkedVehiclesAndStreamingSubsystem::StreamAlongSegment(
+    UWorld *World,
+    const FVector &Start,
+    const FVector &End)
+{
+    if (World == nullptr || CVarCarlaRayAutoStream.GetValueOnGameThread() == 0 ||
+        World->GetWorldPartition() == nullptr)
+    {
+        return;
+    }
+    UWorldPartitionSubsystem *WP = World->GetSubsystem<UWorldPartitionSubsystem>();
+    if (WP == nullptr)
+    {
+        return;
+    }
+    const float RadiusCm = FMath::Max(1000.0f, CVarCarlaRayStreamRadiusCm.GetValueOnGameThread());
+    const FVector Delta = End - Start;
+    // Circles of radius R every R cover a corridor at least 0.87 R wide on each side.
+    const int32 Steps = FMath::Clamp(FMath::CeilToInt32(Delta.Size() / RadiusCm), 0, 256);
+    TArray<FWorldPartitionStreamingQuerySource> Queries;
+    Queries.Reserve(Steps + 1);
+    for (int32 Step = 0; Step <= Steps; ++Step)
+    {
+        FWorldPartitionStreamingQuerySource Query(
+            Start + Delta * (Steps > 0 ? double(Step) / double(Steps) : 0.0));
+        Query.Radius = RadiusCm;
+        Query.bUseGridLoadingRange = false;
+        Queries.Add(Query);
+    }
+    if (WP->IsStreamingCompleted(EWorldPartitionRuntimeCellState::Activated, Queries, false))
+    {
+        return;
+    }
+
+    FActorSpawnParameters SpawnParams;
+    SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+    AActor *PinActor = World->SpawnActor<AActor>(AActor::StaticClass(), FTransform(Start), SpawnParams);
+    if (!IsValid(PinActor))
+    {
+        return;
+    }
+    USceneComponent *Root = NewObject<USceneComponent>(PinActor, TEXT("RayPinRoot"));
+    PinActor->SetRootComponent(Root);
+    Root->SetWorldLocation(Start);
+    Root->RegisterComponent();
+    PinActor->SetActorHiddenInGame(true);
+    PinActor->SetActorEnableCollision(false);
+    UWorldPartitionStreamingSourceComponent *StreamComp =
+        NewObject<UWorldPartitionStreamingSourceComponent>(PinActor, TEXT("CarlaRayStreamingPin"));
+    for (const FWorldPartitionStreamingQuerySource &Query : Queries)
+    {
+        FStreamingSourceShape Shape;
+        Shape.bUseGridLoadingRange = false;
+        Shape.Radius = RadiusCm;
+        Shape.bIsSector = false;
+        Shape.Location = Query.Location - Start;
+        StreamComp->Shapes.Add(Shape);
+    }
+    StreamComp->Priority = EStreamingSourcePriority::High;
+    StreamComp->TargetState = EStreamingSourceTargetState::Activated;
+    StreamComp->EnableStreamingSource();
+    StreamComp->RegisterComponent();
+
+    const carla_streaming::FStreamingWait Wait = carla_streaming::BlockUntilActivated(
+        *World, Queries, FMath::Max(0.0f, CVarCarlaRayStreamWaitSeconds.GetValueOnGameThread()));
+    if (UCarlaFastGeoTaggerSubsystem *Tagger = World->GetSubsystem<UCarlaFastGeoTaggerSubsystem>())
+    {
+        Tagger->TagFastGeoGeometry();
+    }
+    RayPins.Add(FRayPin{PinActor, World->GetTimeSeconds() +
+                                      FMath::Max(0.0f, CVarCarlaRayStreamKeepSeconds.GetValueOnGameThread())});
+    ++RayStreamBlocks;
+    if (RayStreamBlocks <= 20 || RayStreamBlocks % 100 == 0)
+    {
+        UE_LOG(LogCarlaCitySample, Log,
+               TEXT("CarlaStreaming: streamed %d circles of %.0f m along a %.0f m ray: %s after %d pass(es) "
+                    "in %.2f s (visible levels %d -> %d, ray stream %d)"),
+               Queries.Num(), RadiusCm / 100.0f, Delta.Size() / 100.0,
+               Wait.bCompleted ? TEXT("activated") : TEXT("NOT activated"), Wait.Passes, Wait.Seconds,
+               Wait.VisibleBefore, Wait.VisibleAfter, RayStreamBlocks);
+    }
 }
 
 void UCarlaParkedVehiclesAndStreamingSubsystem::ClearConsoleStreamingPins()
@@ -347,6 +491,21 @@ void UCarlaParkedVehiclesAndStreamingSubsystem::Tick(float DeltaTime)
         return;
     }
     const double Now = World->GetTimeSeconds();
+    RayPins.RemoveAll(
+        [Now](const FRayPin &Pin)
+        {
+            AActor *PinActor = Pin.Actor.Get();
+            if (PinActor == nullptr)
+            {
+                return true;
+            }
+            if (Now < Pin.ExpiresAt)
+            {
+                return false;
+            }
+            PinActor->Destroy();
+            return true;
+        });
     if (Now - LastAnchorScanTime >= 0.2)
     {
         LastAnchorScanTime = Now;

@@ -43,6 +43,7 @@ segments carry the authored tangents through, so headings stay continuous.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
 import sys
@@ -142,6 +143,10 @@ class Road:
     junction: str | None = None
     lane_offset_m: float = 0.0
     lane_type: str = "driving"
+    # s at every input vertex, so a pocket's vertex-index extents (u0, u1) can
+    # be turned into the road's own s without re-deriving the arc lengths.
+    vertex_s: list[float] = field(default_factory=list)
+    pockets: list[dict] = field(default_factory=list)
 
 
 def _hermite_to_parampoly3(p0, p1, m0, m1, hdg0):
@@ -205,18 +210,16 @@ def build_road(spec: dict, numeric_id: int) -> Road | None:
     else:
         lane_widths_m = [base_w_m] * n_lanes
 
-    raw_succ_ids = spec.get("lane_succ_ids")
-    lane_succ_ids = (
-        [int(x) if x is not None else None for x in raw_succ_ids]
-        if isinstance(raw_succ_ids, list) and len(raw_succ_ids) == n_lanes
-        else []
-    )
-    raw_pred_ids = spec.get("lane_pred_ids")
-    lane_pred_ids = (
-        [int(x) if x is not None else None for x in raw_pred_ids]
-        if isinstance(raw_pred_ids, list) and len(raw_pred_ids) == n_lanes
-        else []
-    )
+    # A road with pockets has lanes the base lane count does not include; its
+    # link lists are indexed by lane order in the first / last laneSection and
+    # emit_pocket_lanes checks their length against that section.
+    def id_list(raw) -> list[int | None]:
+        if not isinstance(raw, list) or (not spec.get("pockets") and len(raw) != n_lanes):
+            return []
+        return [int(x) if x is not None else None for x in raw]
+
+    lane_succ_ids = id_list(spec.get("lane_succ_ids"))
+    lane_pred_ids = id_list(spec.get("lane_pred_ids"))
 
     road = Road(
         rid=str(spec.get("id", f"road_{numeric_id}")),
@@ -235,6 +238,7 @@ def build_road(spec: dict, numeric_id: int) -> Road | None:
         lane_pred_ids=lane_pred_ids,
         junction=spec.get("junction"),
         lane_offset_m=float(spec.get("lane_offset_cm", 0.0)) * CM_TO_M,
+        pockets=[dict(p) for p in spec.get("pockets") or []],
         # Pedestrian lanes (zonegraph_to_roadnetwork --keep-sidewalks) must be
         # written as sidewalks: as "driving", CARLA routes traffic down them and
         # spawns vehicles on them. Freeway "entry"/"exit" stay "driving" on
@@ -259,6 +263,7 @@ def build_road(spec: dict, numeric_id: int) -> Road | None:
 
     s = 0.0
     for i in range(len(conv) - 1):
+        road.vertex_s.append(s)
         p0, p1 = conv[i][:2], conv[i + 1][:2]
         chord = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
         if chord < 1e-6:
@@ -283,13 +288,16 @@ def build_road(spec: dict, numeric_id: int) -> Road | None:
         road.elevations.append((s, z0, slope, 0.0, 0.0))
         s += length
 
+    road.vertex_s.append(s)
     road.length = s
     return road if road.geometries else None
 
 
 def _lane(parent: ET.Element, lane_id: int, width_m: float, ltype: str = "driving",
           link_succ: int | None = None, link_pred: int | None = None,
-          mark_type: str = "broken", lane_change: str = "both"):
+          mark_type: str = "broken", lane_change: str = "both",
+          width_poly: tuple[float, float, float, float] | None = None,
+          marks: list[tuple[float, str, str]] | None = None):
     """Emit one lane.
 
     link_succ / link_pred are LANE ids in the neighbouring road. Road-level
@@ -298,6 +306,10 @@ def _lane(parent: ET.Element, lane_id: int, width_m: float, ltype: str = "drivin
     boundary, and the traffic manager despawns vehicles that cannot find a next
     waypoint. Junction connectivity is expressed by <laneLink> inside
     <junction> instead, so those are left unlinked here.
+
+    width_poly = (a, b, c, d) writes a cubic width instead of a constant, and
+    marks = [(sOffset, type, laneChange), ...] writes several road marks (a
+    pocket's border allows lane changes only once the lane is wide enough).
     """
     lane = ET.SubElement(parent, "lane", id=str(lane_id), type=ltype, level="false")
     link = ET.SubElement(lane, "link")
@@ -305,11 +317,208 @@ def _lane(parent: ET.Element, lane_id: int, width_m: float, ltype: str = "drivin
         ET.SubElement(link, "predecessor", id=str(link_pred))
     if link_succ is not None:
         ET.SubElement(link, "successor", id=str(link_succ))
-    ET.SubElement(lane, "width", sOffset="0.0", a=f"{width_m:.6f}",
-                  b="0.0", c="0.0", d="0.0")
-    ET.SubElement(lane, "roadMark", sOffset="0.0", type=mark_type, weight="standard",
-                  color="standard", width="0.15", laneChange=lane_change)
+    if width_poly:
+        ET.SubElement(lane, "width", sOffset="0.0",
+                      **{k: _num(v) for k, v in zip("abcd", width_poly)})
+    else:
+        ET.SubElement(lane, "width", sOffset="0.0", a=f"{width_m:.6f}",
+                      b="0.0", c="0.0", d="0.0")
+    for so, mt, lc in marks or [(0.0, mark_type, lane_change)]:
+        ET.SubElement(lane, "roadMark", sOffset=f"{so:.6f}" if marks else "0.0", type=mt, weight="standard",
+                      color="standard", width="0.15", laneChange=lc)
     return lane
+
+
+# --------------------------------------------------------------------------
+# pockets: lanes that open or close over a taper (turn-pocket flares, ramps)
+# --------------------------------------------------------------------------
+# Width of a pocket lane over a taper of length L is the cubic smoothstep
+#     w(x) = W * (3x^2 - 2x^3),  x = (s - s0) / L
+# written as a = 0, b = 0, c = 3W/L^2, d = -2W/L^3 (opening) or the mirror
+# a = W, c = -3W/L^2, d = 2W/L^3 (closing). Its slope is zero at both ends, so
+# the lane edge has no kink where it meets a plateau. When another pocket cuts
+# the taper into several laneSections, each section gets the same curve
+# re-expanded about its own start (taper_poly), so the width stays continuous.
+POCKET_CHANGE_WIDTH_FRACTION = 0.6   # lane change is allowed once w >= 0.6 W
+POCKET_MIN_ROAD_M = 1e-3             # a shorter road cannot hold a taper
+_EPS_S = 1e-3
+
+
+def _num(v: float) -> str:
+    """A cubic coefficient or s value at full precision. Rounding the cubic
+    term to 9 decimals moved the end of a 77 m taper by 0.2 mm, often below
+    zero width. Values below 1e-12 in magnitude are written as 0."""
+    v = float(v)
+    return "0.0" if abs(v) < 1e-12 else repr(v)
+
+
+def taper_poly(width: float, length: float, u: float,
+               opening: bool) -> tuple[float, float, float, float]:
+    """Smoothstep taper of `width` over `length` as (a, b, c, d) in the distance
+    from a point `u` metres into the taper (u = 0: the taper's own start)."""
+    ll, lll = length * length, length ** 3
+    a = width * (3.0 * u * u / ll - 2.0 * u ** 3 / lll)
+    b = width * (6.0 * u / ll - 6.0 * u * u / lll)
+    c = width * (3.0 / ll - 6.0 * u / lll)
+    d = -2.0 * width / lll
+    return (a, b, c, d) if opening else (width - a, -b, -c, -d)
+
+
+def _smoothstep_inverse(y: float) -> float:
+    """x in [0, 1] with 3x^2 - 2x^3 = y."""
+    lo, hi = 0.0, 1.0
+    for _ in range(40):
+        mid = 0.5 * (lo + hi)
+        if 3 * mid * mid - 2 * mid ** 3 < y:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def _u_to_s(r: Road, u: float) -> float:
+    """Road s at vertex-index position `u` (fractional vertex index)."""
+    n = len(r.vertex_s)
+    u = max(0.0, min(float(n - 1), u))
+    i = min(math.floor(u), n - 2)
+    return r.vertex_s[i] + (u - i) * (r.vertex_s[i + 1] - r.vertex_s[i])
+
+
+def pocket_sections(r: Road) -> list[dict]:
+    """Lane sections of a road with pockets, lanes ordered left to right.
+
+    Each section is {s, length, lanes, offset}. A lane is {key, width, pocket,
+    taper, change_at} with key ('b', j) for the j-th chain lane and ('p', i)
+    for the i-th pocket, and width an (a, b, c, d) cubic in the distance from
+    the section start. change_at is where a tapering pocket reaches
+    POCKET_CHANGE_WIDTH_FRACTION of its width, from the section start (it may
+    lie outside the section). `offset` is the laneOffset cubic: the chain's
+    constant offset plus the left pocket's width, which keeps the chain's
+    lanes where the ZoneGraph put them while a pocket opens or closes on their
+    left.
+    """
+    raw = [(_u_to_s(r, p["u0"]), _u_to_s(r, p["u1"])) for p in r.pockets]
+    pts = sorted({0.0, r.length, *[x for sp in raw for x in sp]})
+    cuts = [pts[0]]
+    for x in pts[1:]:
+        if x - cuts[-1] > _EPS_S:
+            cuts.append(x)
+    cuts[-1] = r.length
+    # Each taper starts and ends exactly on a section boundary, so its last
+    # section ends at full width (or zero) and not a fraction of a millimetre off.
+    spans = [tuple(min(cuts, key=lambda c, v=v: abs(c - v)) for v in sp) for sp in raw]
+    x_change = _smoothstep_inverse(POCKET_CHANGE_WIDTH_FRACTION)
+
+    secs = []
+    for sa, sb in itertools.pairwise(cuts):
+        length = sb - sa
+        left, right = [], []
+        for pi, (p, (s0, s1)) in enumerate(zip(r.pockets, spans)):
+            w = float(p["width_cm"]) * CM_TO_M
+            opening = p["kind"] == "open"
+            change_at = None
+            if (sa >= s1 - _EPS_S) if opening else (sb <= s0 + _EPS_S):
+                taper, poly = None, (w, 0.0, 0.0, 0.0)
+            elif sa >= s0 - _EPS_S and sb <= s1 + _EPS_S:
+                taper, poly = p["kind"], taper_poly(w, s1 - s0, sa - s0, opening)
+                change_at = s0 + (x_change if opening else 1.0 - x_change) * (s1 - s0) - sa
+            else:
+                continue
+            (left if p["side"] == "left" else right).append(
+                {"key": ("p", pi), "width": poly, "pocket": True, "taper": taper,
+                 "change_at": change_at})
+        base = [{"key": ("b", j), "pocket": False, "taper": None, "change_at": None,
+                 "width": (r.lane_widths_m[j] if j < len(r.lane_widths_m)
+                           else r.lane_width_m, 0.0, 0.0, 0.0)}
+                for j in range(r.lane_count)]
+        off = [r.lane_offset_m, 0.0, 0.0, 0.0]
+        for lane in left:
+            off = [o + x for o, x in zip(off, lane["width"])]
+        secs.append({"s": sa, "length": length, "lanes": left + base + right,
+                     "offset": tuple(off)})
+    return secs
+
+
+def _pocket_marks(length: float, outer: bool,
+                  pocket: dict | None) -> list[tuple[float, str, str]]:
+    """Road marks of one lane's right border. `pocket` is the tapering pocket
+    lane on either side of that border, if any: lane change across the border
+    is allowed only while the pocket is at least POCKET_CHANGE_WIDTH_FRACTION
+    of its full width."""
+    if outer:
+        return [(0.0, "solid", "none")]
+    if pocket is None:
+        return [(0.0, "broken", "both")]
+    first, then = ("none", "both") if pocket["taper"] == "open" else ("both", "none")
+    x = pocket["change_at"]
+    if x <= _EPS_S:
+        return [(0.0, "broken", then)]
+    if x >= length - _EPS_S:
+        return [(0.0, "broken", first)]
+    return [(0.0, "broken", first), (x, "broken", then)]
+
+
+def _chain_ids(r: Road, ids: list[int | None], flag: str) -> list[int | None]:
+    """Entries of the chain lanes in a link list indexed in pocket-road lane
+    order (left pockets present at that end first, see
+    zonegraph_to_roadnetwork._road_orders); [] if the list does not fit."""
+    k = sum(1 for p in r.pockets if p["side"] == "left" and p.get(flag))
+    chain = ids[k:k + r.lane_count]
+    return chain if len(chain) == r.lane_count else []
+
+
+def emit_pocket_lanes(lanes_el: ET.Element, r: Road, secs: list[dict],
+                      pred_is_road: bool, succ_is_road: bool) -> int:
+    """Write the laneOffset records and laneSections of a road with pockets.
+
+    Lane ids are derived per section (a left pocket shifts every chain lane by
+    one). Links inside the road follow each lane across section boundaries; the
+    links at the road ends come from r.lane_pred_ids (first section) and
+    r.lane_succ_ids (last section), indexed in lane order. A list whose length
+    does not match its section is not guessed at: those lanes stay unlinked.
+    Returns the number of such lists.
+    """
+    if any(p["side"] == "left" for p in r.pockets):
+        for sec in secs:
+            ET.SubElement(lanes_el, "laneOffset", s=_num(sec["s"]),
+                          **{k: _num(v) for k, v in zip("abcd", sec["offset"])})
+    elif abs(r.lane_offset_m) > 1e-9:
+        ET.SubElement(lanes_el, "laneOffset", s="0.0", a=f"{r.lane_offset_m:.6f}",
+                      b="0.0", c="0.0", d="0.0")
+
+    ids = [{lane["key"]: -(i + 1) for i, lane in enumerate(sec["lanes"])} for sec in secs]
+    pred_ok = pred_is_road and len(r.lane_pred_ids) == len(secs[0]["lanes"])
+    succ_ok = succ_is_road and len(r.lane_succ_ids) == len(secs[-1]["lanes"])
+    mismatched = int(pred_is_road and not pred_ok) + int(succ_is_road and not succ_ok)
+    for k, sec in enumerate(secs):
+        se = ET.SubElement(lanes_el, "laneSection", s=_num(sec["s"]))
+        centre = ET.SubElement(se, "center")
+        c_lane = ET.SubElement(centre, "lane", id="0", type="none", level="false")
+        ET.SubElement(c_lane, "roadMark", sOffset="0.0", type="solid", weight="standard",
+                      color="standard", width="0.15", laneChange="none")
+        right = ET.SubElement(se, "right")
+        n = len(sec["lanes"])
+        for i, lane in enumerate(sec["lanes"]):
+            if k > 0:
+                l_pred = ids[k - 1].get(lane["key"])
+            else:
+                l_pred = r.lane_pred_ids[i] if pred_ok else None
+            if k < len(secs) - 1:
+                l_succ = ids[k + 1].get(lane["key"])
+            else:
+                l_succ = r.lane_succ_ids[i] if succ_ok else None
+            outer = i == n - 1
+            # A lane's mark is its right border. While a pocket tapers, the
+            # border it shares with its neighbour follows the pocket.
+            tapering = None
+            if not outer:
+                for cand in (lane, sec["lanes"][i + 1]):
+                    if cand["pocket"] and cand["taper"]:
+                        tapering = cand
+            _lane(right, -(i + 1), 0.0, r.lane_type, link_succ=l_succ, link_pred=l_pred,
+                  width_poly=lane["width"],
+                  marks=_pocket_marks(sec["length"], outer, tapering))
+    return mismatched
 
 
 # Painted width of a crossing, along the direction of vehicle travel. The
@@ -508,11 +717,41 @@ def to_xodr(net: dict, name: str = "CitySample") -> ET.ElementTree:
     roads: list[Road] = []
     id_map: dict[str, int] = {}
     road_elems: dict[int, ET.Element] = {}
+    n_short = 0
     for i, spec in enumerate(net.get("roads", [])):
         r = build_road(spec, i)
         if r:
+            if r.pockets and r.length <= POCKET_MIN_ROAD_M:
+                # No taper fits: pocket_sections would give the road no
+                # laneSection at all. Write its chain lanes only.
+                r.lane_pred_ids = _chain_ids(r, r.lane_pred_ids, "at_start")
+                r.lane_succ_ids = _chain_ids(r, r.lane_succ_ids, "at_end")
+                r.pockets = []
+                n_short += 1
             id_map[r.rid] = r.numeric_id
             roads.append(r)
+    if n_short:
+        print(f"  {n_short:,} pocket roads of {POCKET_MIN_ROAD_M * 1000:.0f} mm or less "
+              "written without their pockets")
+
+    # Lane ids at either end of every road, so no fallback link names a lane
+    # the next road lacks (LibCarla dereferences a missing lane and crashes).
+    by_rid = {r.rid: r for r in roads}
+    sections = {r.rid: pocket_sections(r) for r in roads if r.pockets}
+
+    def end_lanes(r: Road, at_start: bool) -> set[int]:
+        if r.pockets:
+            return {-(i + 1) for i in range(len(sections[r.rid][0 if at_start else -1]["lanes"]))}
+        ids = {-(i + 1) for i in range(r.lane_count)}
+        return ids if r.unidirectional else ids | {i + 1 for i in range(r.lane_count)}
+
+    def links_road(spec: dict | None) -> bool:
+        return (spec or {}).get("type") == "road" and str(spec.get("id")) in by_rid
+
+    def has_lane(spec: dict, lane_id: int) -> bool:
+        return lane_id in end_lanes(by_rid[str(spec.get("id"))],
+                                    spec.get("contact", "start") == "start")
+    n_mismatched = 0
 
     # Clear of every road id - see junction_id_base for what overlap costs.
     jbase = junction_id_base(len(net.get("roads", [])))
@@ -575,6 +814,14 @@ def to_xodr(net: dict, name: str = "CitySample") -> ET.ElementTree:
                           b=f"{b:.9f}", c=f"{c:.6f}", d=f"{d:.6f}")
 
         lanes = ET.SubElement(rd, "lanes")
+        # Only a road-to-road link produces a lane-level link; a link into a
+        # junction is resolved by that junction's <laneLink> entries.
+        succ_is_road = links_road(r.successor)
+        pred_is_road = links_road(r.predecessor)
+        if r.pockets:
+            n_mismatched += emit_pocket_lanes(lanes, r, sections[r.rid],
+                                              pred_is_road, succ_is_road)
+            continue
         # Shifts lane 0 laterally off the reference line. With a single
         # right lane of width W and an offset of W/2, that lane's centre
         # lands exactly on the reference line - i.e. on the ZoneGraph
@@ -611,26 +858,25 @@ def to_xodr(net: dict, name: str = "CitySample") -> ET.ElementTree:
                       laneChange="none" if solid_centre else "both")
 
         right = ET.SubElement(sec, "right")
-        # Only a road-to-road link produces a lane-level link; a link into a
-        # junction is resolved by that junction's <laneLink> entries.
-        succ_is_road = (r.successor or {}).get("type") == "road"
-        pred_is_road = (r.predecessor or {}).get("type") == "road"
         for i in range(1, n_side + 1):
             w_m = r.lane_widths_m[i - 1] if i - 1 < len(r.lane_widths_m) else r.lane_width_m
             if r.lane_succ_ids:
                 l_succ = r.lane_succ_ids[i - 1] if succ_is_road else None
             else:
-                l_succ = -i if succ_is_road else None
+                l_succ = -i if succ_is_road and has_lane(r.successor, -i) else None
             if r.lane_pred_ids:
                 l_pred = r.lane_pred_ids[i - 1] if pred_is_road else None
             else:
-                l_pred = -i if pred_is_road else None
+                l_pred = -i if pred_is_road and has_lane(r.predecessor, -i) else None
             is_outer = (i == n_side) or (r.lane_type != "driving")
             _lane(right, -i, w_m, r.lane_type,
                   link_succ=l_succ, link_pred=l_pred,
                   mark_type="solid" if is_outer else "broken",
                   lane_change="none" if is_outer else "both")
 
+    if n_mismatched:
+        print(f"WARNING: {n_mismatched:,} pocket road ends carry a lane link list that does not "
+              "match their laneSection; those lanes were left unlinked.", file=sys.stderr)
     n_cw, n_projected = emit_crosswalks(roads, net.get("crosswalks", []), road_elems)
     if n_cw:
         print(f"  {n_cw:,} crosswalk objects"
@@ -667,12 +913,15 @@ def carla_lane_successors(root: ET.Element) -> dict[tuple[int, int], list[tuple[
         e = road.find(f"link/{tag}")
         return int(e.get("elementId")) if e is not None else 0
 
-    right_lanes: dict[int, dict[int, ET.Element]] = {}
-    for rid, road in roads.items():
-        right_lanes[rid] = {
-            int(l.get("id")): l
-            for l in road.findall("lanes/laneSection/right/lane")
-        }
+    # A road with pockets has several laneSections. Links into a road meet its
+    # first section, links out of it leave from its last.
+    def section_lanes(road: ET.Element, which: int) -> dict[int, ET.Element]:
+        secs = road.findall("lanes/laneSection")
+        return ({int(l.get("id")): l for l in secs[which].findall("right/lane")}
+                if secs else {})
+
+    first_lanes = {rid: section_lanes(road, 0) for rid, road in roads.items()}
+    last_lanes = {rid: section_lanes(road, -1) for rid, road in roads.items()}
 
     def lane_link_id(lane_el: ET.Element, tag: str) -> int:
         e = lane_el.find(f"link/{tag}")
@@ -681,10 +930,10 @@ def carla_lane_successors(root: ET.Element) -> dict[tuple[int, int], list[tuple[
     out: dict[tuple[int, int], list[tuple[int, int]]] = {}
     for rid, road in roads.items():
         nxt = link(road, "successor")
-        for lid, lane_el in right_lanes[rid].items():
+        for lid, lane_el in last_lanes[rid].items():
             if nxt in roads:
                 target_lid = lane_link_id(lane_el, "successor")
-                if target_lid != 0 and target_lid in right_lanes[nxt]:
+                if target_lid != 0 and target_lid in first_lanes[nxt]:
                     out[(rid, lid)] = [(nxt, target_lid)]
                 else:
                     out[(rid, lid)] = []
@@ -696,11 +945,11 @@ def carla_lane_successors(root: ET.Element) -> dict[tuple[int, int], list[tuple[
                 c_pred = link(roads[c], "predecessor")
                 c_succ = link(roads[c], "successor")
                 if c_pred == rid:
-                    for clid, cl_el in right_lanes[c].items():
+                    for clid, cl_el in first_lanes[c].items():
                         if lane_link_id(cl_el, "predecessor") == lid:
                             j_opts.append((c, clid))
                 if c_succ == rid:
-                    for clid, cl_el in right_lanes[c].items():
+                    for clid, cl_el in last_lanes[c].items():
                         if lane_link_id(cl_el, "successor") == lid:
                             j_opts.append((c, clid))
             out[(rid, lid)] = j_opts
@@ -717,10 +966,367 @@ def carla_successors(root: ET.Element) -> dict[int, list[int]]:
     }
 
 
+def invalid_lane_links(root: ET.Element) -> list[str]:
+    """Lane links whose target lane does not exist in the laneSection they lead
+    into. LibCarla resolves such a link to a null lane and dereferences it
+    (MapBuilder::CreatePointersBetweenRoadSegments), so the map crashes on load.
+
+    A link inside a road leads into the neighbouring laneSection. A link at a
+    road end leads into the linked road's first laneSection (contactPoint
+    start) or last one (contactPoint end). A lane link at a road end whose road
+    link is missing is invalid too: LibCarla then follows road id 0. A road
+    link into a junction makes LibCarla ignore the lane link, so it is skipped.
+    """
+    roads = {r.get("id"): r for r in root.findall("road")}
+
+    def lane_ids(sec: ET.Element) -> set[int]:
+        return {int(x.get("id")) for x in sec.findall("left/lane") + sec.findall("right/lane")}
+
+    out: list[str] = []
+    for rid, road in roads.items():
+        secs = road.findall("lanes/laneSection")
+        ids = [lane_ids(sec) for sec in secs]
+        for k, sec in enumerate(secs):
+            for lane in sec.findall("left/lane") + sec.findall("right/lane"):
+                for tag, step in (("predecessor", -1), ("successor", 1)):
+                    le = lane.find(f"link/{tag}")
+                    if le is None:
+                        continue
+                    target = int(le.get("id"))
+                    if 0 <= k + step < len(secs):
+                        if target not in ids[k + step]:
+                            out.append(f"road {rid} laneSection {k} lane {lane.get('id')} "
+                                       f"{tag} {target}: not in laneSection {k + step}")
+                        continue
+                    link = road.find(f"link/{tag}")
+                    if link is not None and link.get("elementType") == "junction":
+                        continue
+                    tgt = roads.get(link.get("elementId")) if link is not None else None
+                    tsecs = tgt.findall("lanes/laneSection") if tgt is not None else []
+                    if not tsecs:
+                        out.append(f"road {rid} laneSection {k} lane {lane.get('id')} "
+                                   f"{tag} {target}: no {tag} road")
+                        continue
+                    at_start = link.get("contactPoint", "start") == "start"
+                    if target not in lane_ids(tsecs[0] if at_start else tsecs[-1]):
+                        out.append(f"road {rid} laneSection {k} lane {lane.get('id')} "
+                                   f"{tag} {target}: not in road {tgt.get('id')} "
+                                   f"({'first' if at_start else 'last'} laneSection)")
+    return out
+
+
+def carla_dead_ends(root: ET.Element) -> list[tuple[int, int, int, float]]:
+    """(road, laneSection index, lane, width at the section end) of every
+    right-hand driving lane that LibCarla gives no next lane, in every
+    laneSection. In a middle section MapBuilder::GetLaneNext follows only the
+    lane's successor link into the next section; a lane without one ends there
+    (a pocket that closes mid-road ends this way, at width 0). In the last
+    section the road or junction successor decides (carla_lane_successors)."""
+    lane_succ = carla_lane_successors(root)
+    out = []
+    for road in root.findall("road"):
+        rid = int(road.get("id"))
+        secs = road.findall("lanes/laneSection")
+        for k, sec in enumerate(secs):
+            last = k == len(secs) - 1
+            s_end = float(road.get("length")) if last else float(secs[k + 1].get("s"))
+            nxt = set() if last else {int(x.get("id")) for x in secs[k + 1].findall("right/lane")}
+            for lane in sec.findall("right/lane[@type='driving']"):
+                lid = int(lane.get("id"))
+                if last:
+                    if lane_succ.get((rid, lid)):
+                        continue
+                else:
+                    e = lane.find("link/successor")
+                    if e is not None and int(e.get("id")) in nxt:
+                        continue
+                w = lane.find("width")
+                out.append((rid, k, lid,
+                            _poly(w, s_end - float(sec.get("s"))) if w is not None else 0.0))
+    return out
+
+
+def _poly(el: ET.Element, ds: float) -> float:
+    a, b, c, d = (float(el.get(k)) for k in "abcd")
+    return a + ds * (b + ds * (c + ds * d))
+
+
+def _pocket_fix_selftests() -> list[str]:
+    """Regression cases for pocket roads: links into missing lanes, overlapping
+    tapers, end-width precision, a road of 0.5 mm, a pocket that closes
+    mid-road, and a pocket lane that enters a junction through its own
+    connecting road."""
+    fails: list[str] = []
+    x = {"tangent": [1.0, 0.0, 0.0]}
+
+    def pts(*xs_cm):
+        return [{"pos": [v, 0.0, 0.0], **x} for v in xs_cm]
+
+    def road(rid, points, pockets, **extra):
+        base = {"id": rid, "points": points, "lane_width_cm": 350.0,
+                "lane_widths_cm": [350.0], "unidirectional": True, "lane_count": 1,
+                "lane_offset_cm": 175.0, "pockets": pockets}
+        base.update(extra)
+        return base
+
+    def pocket(side, kind, u0, u1, n, at_start, at_end, lane=8):
+        return {"lane": lane, "side": side, "kind": kind, "u0": u0, "u1": u1,
+                "width_cm": 350.0, "n_points": n, "at_start": at_start, "at_end": at_end}
+
+    def plain(rid, x0, x1, **extra):
+        base = {"id": rid, "points": pts(x0, x1), "lane_width_cm": 350.0,
+                "unidirectional": True, "lane_count": 1, "lane_offset_cm": 175.0}
+        base.update(extra)
+        return base
+
+    def lanes_at(rd, s):
+        """laneOffset, then [(lane id, width)] right to left order, at road s."""
+        secs = rd.findall("lanes/laneSection")
+        sec = [q for q in secs if float(q.get("s")) <= s + 1e-9][-1]
+        offs = rd.findall("lanes/laneOffset")
+        off = [o for o in offs if float(o.get("s")) <= s + 1e-9][-1]
+        ws = [(int(ln.get("id")), _poly(ln.find("width"), s - float(sec.get("s"))))
+              for ln in sec.findall("right/lane")]
+        return _poly(off, s - float(off.get("s"))), ws
+
+    # A pocket road whose last-section link list does not match its lane count
+    # must not fall back to lane ids the next road lacks (N has one lane).
+    to_n = {"type": "road", "id": "N", "contact": "start"}
+    root = to_xodr({"roads": [
+        road("F", pts(0.0, 3000.0, 6000.0),
+             [pocket("right", "close", 1.0, 2.0, 3, True, True)],
+             lane_succ_ids=[], successor=to_n),
+        plain("N", 6000.0, 7000.0, predecessor={"type": "road", "id": "F", "contact": "end"})]},
+        name="fallback").getroot()
+    bad = invalid_lane_links(root)
+    if bad:
+        fails.append(f"link fallback: lane links into missing lanes: {bad}")
+
+    # The check itself must see a link into a missing lane.
+    probe = ET.fromstring(
+        '<OpenDRIVE><road id="0" length="1"><link><successor elementType="road" '
+        'elementId="1" contactPoint="start"/></link><lanes><laneSection s="0"><right>'
+        '<lane id="-2" type="driving"><link><successor id="-2"/></link></lane></right>'
+        '</laneSection></lanes></road><road id="1" length="1"><lanes><laneSection s="0">'
+        '<right><lane id="-1" type="driving"/></right></laneSection></lanes></road></OpenDRIVE>')
+    if len(invalid_lane_links(probe)) != 1:
+        fails.append("invalid_lane_links: a successor into a missing lane was not reported")
+
+    # Overlapping tapers: a left pocket opens over s = 10..30 m, a right pocket
+    # closes over s = 20..40 m, so each taper is cut into two laneSections.
+    # Every lane width and the laneOffset must stay continuous across every
+    # boundary, and the chain lane must stay on the reference line.
+    root = to_xodr({"roads": [road(
+        "O", pts(*[v * 1000.0 for v in range(6)]),
+        [pocket("left", "open", 1.0, 3.0, 6, False, True, lane=7),
+         pocket("right", "close", 2.0, 4.0, 6, True, False)])]}, name="overlap").getroot()
+    rd = root.find("road")
+    secs = rd.findall("lanes/laneSection")
+    for k in range(len(secs) - 1):
+        s_b = float(secs[k + 1].get("s"))
+        ds = s_b - float(secs[k].get("s"))
+        after = {int(ln.get("id")): ln for ln in secs[k + 1].findall("right/lane")}
+        for ln in secs[k].findall("right/lane"):
+            succ = ln.find("link/successor")
+            w0 = _poly(ln.find("width"), ds)
+            w1 = _poly(after[int(succ.get("id"))].find("width"), 0.0) if succ is not None else 0.0
+            if abs(w0 - w1) > 1e-6:
+                fails.append(f"overlapping tapers: lane {ln.get('id')} width jumps "
+                             f"{w0:.4f} -> {w1:.4f} at s={s_b:.1f}")
+        off = rd.findall("lanes/laneOffset")
+        if len(off) == len(secs) and abs(_poly(off[k], ds) - _poly(off[k + 1], 0.0)) > 1e-6:
+            fails.append(f"overlapping tapers: laneOffset jumps at s={s_b:.1f}")
+    for i in range(101):
+        s = min(0.5 * i, 49.999)
+        lo, ws = lanes_at(rd, s)
+        n_left = 1 if s >= 10.0 else 0      # the left pocket lane is the first right lane
+        t = lo - sum(w for _, w in ws[:n_left]) - 0.5 * ws[n_left][1]
+        if abs(t) > 1e-6:
+            fails.append(f"overlapping tapers: chain lane centre at s={s:.1f} is t={t:.4f}")
+            break
+
+    # End widths are exact and never negative: a 76.89 m closing taper written
+    # with 9 decimals ended 0.2 mm off.
+    root = to_xodr({"roads": [road("P", pts(0.0, 7689.0),
+                                   [pocket("right", "close", 0.0, 1.0, 2, True, True)])]},
+                   name="precision").getroot()
+    rd = root.find("road")
+    length = float(rd.get("length"))
+    w_el = rd.find("lanes/laneSection/right/lane[@id='-2']/width")
+    ends = (_poly(w_el, 0.0), _poly(w_el, length))
+    low = min(_poly(w_el, length * i / 400.0) for i in range(401))
+    if abs(ends[0] - 3.5) > 1e-9 or abs(ends[1]) > 1e-9 or low < -1e-12:
+        fails.append(f"taper precision: width runs {ends[0]!r} -> {ends[1]!r}, minimum {low!r}")
+
+    # A pocket road of 0.5 mm still gets a laneSection and valid links.
+    try:
+        root = to_xodr({"roads": [
+            road("Z", pts(0.0, 0.05), [pocket("right", "close", 0.0, 1.0, 2, True, True)],
+                 lane_pred_ids=[None, None], lane_succ_ids=[-1, -1], successor=to_n),
+            plain("N", 0.05, 1000.0, predecessor={"type": "road", "id": "Z", "contact": "end"})]},
+            name="short").getroot()
+        z = next(r for r in root.findall("road") if r.get("name") == "Z")
+        if not z.findall("lanes/laneSection") or invalid_lane_links(root):
+            fails.append("0.5 mm pocket road: no laneSection or an invalid lane link")
+    except (ValueError, ZeroDivisionError, StopIteration) as e:
+        fails.append(f"0.5 mm pocket road: {type(e).__name__}: {e}")
+
+    # A pocket that closes mid-road ends at width 0 in a middle laneSection.
+    # CARLA gives that lane no next lane, and the dead-end check must say so.
+    root = to_xodr({"roads": [
+        road("M", pts(0.0, 3000.0, 6000.0), [pocket("right", "close", 0.5, 1.0, 3, True, False)],
+             lane_pred_ids=[], lane_succ_ids=[-1], successor=to_n),
+        plain("N", 6000.0, 7000.0, predecessor={"type": "road", "id": "M", "contact": "end"})]},
+        name="midroad").getroot()
+    m_id = next(int(r.get("id")) for r in root.findall("road") if r.get("name") == "M")
+    dead = [(k, lid) for (rid, k, lid, w) in carla_dead_ends(root) if rid == m_id and abs(w) < 1e-6]
+    if dead != [(1, -2)]:
+        fails.append(f"dead-end check: the pocket closing mid-road (laneSection 1, lane -2) "
+                     f"must be reported, got {dead}")
+
+    # A closing pocket whose lane merges inside a junction reaches it through its
+    # own connecting road (CARLA reads the connecting lane's predecessor only).
+    to_j = {"type": "junction", "id": "J"}
+    root = to_xodr({"roads": [
+        road("A", pts(0.0, 3000.0, 6000.0), [pocket("right", "close", 1.0, 2.0, 3, True, True)],
+             lane_pred_ids=[], lane_succ_ids=[None, None], successor=to_j),
+        plain("C1", 6000.0, 7000.0, junction="J", lane_pred_ids=[-1], lane_succ_ids=[-1],
+              predecessor={"type": "road", "id": "A", "contact": "end"},
+              successor={"type": "road", "id": "B", "contact": "start"}),
+        plain("C2", 6000.0, 7000.0, junction="J", lane_pred_ids=[-2], lane_succ_ids=[-1],
+              predecessor={"type": "road", "id": "A", "contact": "end"},
+              successor={"type": "road", "id": "B", "contact": "start"}),
+        plain("B", 7000.0, 9000.0, predecessor=to_j)],
+        "junctions": [{"id": "J", "center": [6500, 0, 0], "connections": [
+            {"incoming": "A", "connecting": "C1", "contact": "start", "lane_links": [[-1, -1]]},
+            {"incoming": "A", "connecting": "C2", "contact": "start", "lane_links": [[-2, -1]]}]}]},
+        name="jmerge").getroot()
+    rid = {r.get("name"): int(r.get("id")) for r in root.findall("road")}
+    ls = carla_lane_successors(root)
+    if ls.get((rid["A"], -2)) != [(rid["C2"], -1)] or ls.get((rid["A"], -1)) != [(rid["C1"], -1)]:
+        fails.append(f"junction merge: lanes -1/-2 must enter the junction, got "
+                     f"{ls.get((rid['A'], -1))} / {ls.get((rid['A'], -2))}")
+    return fails
+
+
+def _pocket_selftest() -> list[str]:
+    """Roads with a left pocket (opens mid-road) and a right pocket (closes at
+    the end), checked as a reader of the file would: lane centres from the
+    laneOffset and width cubics, lane ids and links per laneSection."""
+    fails: list[str] = []
+    pts = [{"pos": [x, 0.0, 0.0], "tangent": [1.0, 0.0, 0.0]} for x in (0.0, 3000.0, 6000.0)]
+    to_road = {"type": "road", "id": "N", "contact": "start"}
+
+    def road(rid, pocket, **extra):
+        base = {"id": rid, "points": pts, "lane_width_cm": 350.0, "lane_widths_cm": [350.0],
+                "unidirectional": True, "lane_count": 1, "lane_offset_cm": 175.0,
+                "pockets": [pocket], "successor": to_road}
+        base.update(extra)
+        return base
+
+    left = {"lane": 7, "side": "left", "kind": "open", "u0": 0.5, "u1": 1.0,
+            "width_cm": 350.0, "n_points": 3, "at_start": False, "at_end": True}
+    right = {"lane": 8, "side": "right", "kind": "close", "u0": 1.0, "u1": 2.0,
+             "width_cm": 350.0, "n_points": 3, "at_start": True, "at_end": True}
+    nxt = {"id": "N", "points": [{"pos": [6000.0, 0.0, 0.0], "tangent": [1.0, 0.0, 0.0]},
+                                 {"pos": [7000.0, 0.0, 0.0], "tangent": [1.0, 0.0, 0.0]}],
+           "lane_width_cm": 350.0, "unidirectional": True, "lane_count": 1,
+           "lane_offset_cm": 175.0,
+           "predecessor": {"type": "road", "id": "R", "contact": "end"}}
+    root = to_xodr({"roads": [
+        road("L", left, lane_pred_ids=[], lane_succ_ids=[-1, -1]),
+        road("R", right, lane_pred_ids=[None, None], lane_succ_ids=[-1, -1]),
+        nxt]}, name="pockets").getroot()
+    by = {r.get("name"): r for r in root.findall("road")}
+
+    def lane_centres(rd, s):
+        """{lane id: centre t} at road position s, as OpenDRIVE defines it."""
+        secs = rd.findall("lanes/laneSection")
+        sec = [x for x in secs if float(x.get("s")) <= s + 1e-9][-1]
+        offs = rd.findall("lanes/laneOffset")
+        off = [o for o in offs if float(o.get("s")) <= s + 1e-9][-1]
+        t, out = _poly(off, s - float(off.get("s"))), {}
+        for lane in sec.findall("right/lane"):
+            w = _poly(lane.find("width"), s - float(sec.get("s")))
+            out[int(lane.get("id"))] = (t - 0.5 * w, w)
+            t -= w
+        return out
+
+    # Left pocket: opens between s = 15 m and 30 m, to the left of the chain
+    # lane. The chain lane must stay on the reference line throughout, which
+    # only holds if the laneOffset cubic follows the pocket's width.
+    rd = by["L"]
+    secs = rd.findall("lanes/laneSection")
+    if [round(float(x.get("s")), 3) for x in secs] != [0.0, 15.0, 30.0]:
+        fails.append(f"left pocket: expected laneSections at 0, 15, 30 m, got "
+                     f"{[x.get('s') for x in secs]}")
+    else:
+        if len(rd.findall("lanes/laneOffset")) != 3:
+            fails.append("left pocket: expected one laneOffset record per laneSection")
+        ids = [[int(l.get("id")) for l in x.findall("right/lane")] for x in secs]
+        if ids != [[-1], [-1, -2], [-1, -2]]:
+            fails.append(f"left pocket: lane ids per section {ids}, expected [-1], [-1,-2], [-1,-2]")
+        for k in range(61):
+            s = min(k, 59.999)
+            c = lane_centres(rd, s)
+            chain_lane = c[-1] if s < 15.0 else c[-2]
+            if abs(chain_lane[0]) > 1e-6:
+                fails.append(f"left pocket: chain lane centre at s={s:.0f} is t={chain_lane[0]:.6f}, "
+                             "not on the reference line")
+                break
+        w_end = lane_centres(rd, 29.999)[-1][1]
+        if abs(w_end - 3.5) > 1e-3 or abs(lane_centres(rd, 15.0)[-1][1]) > 1e-9:
+            fails.append(f"left pocket: width should run 0 -> 3.5 m over the taper, ends {w_end:.4f}")
+        lk = [(l.get("id"), l.find("link/predecessor"), l.find("link/successor"))
+              for l in secs[1].findall("right/lane")]
+        if (lk[0][1] is not None or lk[1][1] is None or lk[1][1].get("id") != "-1"
+                or lk[1][2] is None or lk[1][2].get("id") != "-2"):
+            fails.append("left pocket: the chain lane must be -1 in section 0 and -2 after; "
+                         "the pocket must have no predecessor")
+        marks = [(m.get("sOffset"), m.get("laneChange"))
+                 for m in secs[1].findall("right/lane[@id='-1']/roadMark")]
+        if len(marks) != 2 or marks[0][1] != "none" or marks[1][1] != "both":
+            fails.append(f"left pocket: border marks while opening should switch none -> both, got {marks}")
+        if secs[2].find("right/lane[@id='-1']/roadMark").get("laneChange") != "both":
+            fails.append("left pocket: lane change must be allowed across the full-width border")
+
+    # Right pocket that closes over the second half of the road.
+    rd = by["R"]
+    secs = rd.findall("lanes/laneSection")
+    if [round(float(x.get("s")), 3) for x in secs] != [0.0, 30.0]:
+        fails.append(f"right pocket: expected laneSections at 0 and 30 m, got {[x.get('s') for x in secs]}")
+    else:
+        if len(rd.findall("lanes/laneOffset")) != 1:
+            fails.append("right pocket: a right pocket must not need extra laneOffset records")
+        for k in range(61):
+            s = min(k, 59.999)
+            c = lane_centres(rd, s)
+            if abs(c[-1][0]) > 1e-6:
+                fails.append(f"right pocket: chain lane drifted to t={c[-1][0]:.6f} at s={s:.0f}")
+                break
+        if abs(lane_centres(rd, 59.9999)[-2][1]) > 1e-3 or abs(lane_centres(rd, 29.999)[-2][1] - 3.5) > 1e-3:
+            fails.append("right pocket: width should be 3.5 m until s=30 and reach 0 at the end")
+        ends = [(l.get("id"), l.find("link/successor").get("id"))
+                for l in secs[-1].findall("right/lane")]
+        if ends != [("-1", "-1"), ("-2", "-1")]:
+            fails.append(f"right pocket: both lanes must continue into lane -1 of the next road, got {ends}")
+    # CARLA resolves these links the same way (first section in, last section out).
+    ls = carla_lane_successors(root)
+    rid = {r.get("name"): int(r.get("id")) for r in root.findall("road")}
+    if ls.get((rid["R"], -2)) != [(rid["N"], -1)] or ls.get((rid["R"], -1)) != [(rid["N"], -1)]:
+        fails.append(f"right pocket: lane successors as CARLA resolves them: "
+                     f"{ls.get((rid['R'], -1))}, {ls.get((rid['R'], -2))}")
+    bad = invalid_lane_links(root)
+    if bad:
+        fails.append(f"pocket roads: lane links into missing lanes: {bad}")
+    return fails + _pocket_fix_selftests()
+
+
 # --------------------------------------------------------------------------
 def selftest() -> int:
     """Round-trip a synthetic network and assert the geometry is continuous."""
-    import tempfile, os
+    import os
+    import tempfile
 
     # A 90-degree corner: straight east, then curving north.
     pts = []
@@ -860,6 +1466,42 @@ def selftest() -> int:
     if nxt.get(rid["S"]) != [rid["B"]] or nxt.get(rid["T"]) != [rid["C"]]:
         failures.append("connecting roads must continue into their exits")
 
+    # Merge junction (zonegraph_to_roadnetwork.py _branch_junctions): two roads
+    # end in one junction, each through its own connecting road, into lanes -1
+    # and -2 of one outgoing road. Both must reach the outgoing road, which has
+    # a single predecessor entry (the junction).
+    to_m = {"type": "junction", "id": "M"}
+
+    def conn(rid, x0, y0, pred, succ_lane):
+        return {**one_lane(rid, x0, y0, 6000, 0, junction="M",
+                           predecessor={"type": "road", "id": pred, "contact": "end"},
+                           successor={"type": "road", "id": "O", "contact": "start"}),
+                "lane_pred_ids": [-1], "lane_succ_ids": [succ_lane]}
+    merge = to_xodr({
+        "roads": [
+            one_lane("P", 0, 0, 4000, 0, successor=to_m),
+            one_lane("Q", 0, 1000, 4000, 1000, successor=to_m),
+            conn("CP", 4000, 0, "P", -1),
+            conn("CQ", 4000, 1000, "Q", -2),
+            {**one_lane("O", 6000, 0, 9000, 0, predecessor=to_m), "lane_count": 2,
+             "lane_widths_cm": [350.0, 350.0]},
+        ],
+        "junctions": [{"id": "M", "center": [5000, 0, 0], "connections": [
+            {"incoming": "P", "connecting": "CP", "contact": "start", "lane_links": [[-1, -1]]},
+            {"incoming": "Q", "connecting": "CQ", "contact": "start", "lane_links": [[-1, -1]]},
+        ]}],
+    }, name="merge").getroot()
+    mid = {r.get("name"): int(r.get("id")) for r in merge.findall("road")}
+    lane_next = carla_lane_successors(merge)
+    if lane_next.get((mid["P"], -1)) != [(mid["CP"], -1)] or lane_next.get(
+            (mid["Q"], -1)) != [(mid["CQ"], -1)]:
+        failures.append(f"merge junction: P and Q must enter their connecting roads, got "
+                        f"{lane_next.get((mid['P'], -1))} {lane_next.get((mid['Q'], -1))}")
+    if lane_next.get((mid["CP"], -1)) != [(mid["O"], -1)] or lane_next.get(
+            (mid["CQ"], -1)) != [(mid["O"], -2)]:
+        failures.append("merge junction: connecting roads must reach lanes -1 and -2 of O, got "
+                        f"{lane_next.get((mid['CP'], -1))} {lane_next.get((mid['CQ'], -1))}")
+
     # A pedestrian lane kept with --keep-sidewalks is a SIDEWALK. Written as
     # "driving", CARLA would route and spawn traffic on it.
     walk = to_xodr({"roads": [dict(one_lane("P", 0, 0, 5000, 0), lane_type="sidewalk"),
@@ -934,6 +1576,8 @@ def selftest() -> int:
     if (c_mark, l1_mark, l2_mark) != ("none", "both", "none"):
         failures.append(f"expected laneChange ('none', 'both', 'none'), got {(c_mark, l1_mark, l2_mark)}")
 
+    failures.extend(_pocket_selftest())
+
     # It must serialise and re-parse.
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "t.xodr")
@@ -974,34 +1618,46 @@ def main() -> int:
     root = tree.getroot()
     n_r, n_j = len(root.findall("road")), len(root.findall("junction"))
     n_ml = sum(1 for r in root.findall("road")
-               if len(r.findall("lanes/laneSection/right/lane[@type='driving']")) > 1)
+               if max((len(sec.findall("right/lane[@type='driving']"))
+                       for sec in r.findall("lanes/laneSection")), default=0) > 1)
+    n_sec = sum(1 for r in root.findall("road") if len(r.findall("lanes/laneSection")) > 1)
     total = sum(float(r.get("length")) for r in root.findall("road"))
-    print(f"wrote {args.output}: {n_r} roads ({n_ml} multi-lane), {n_j} junctions, {total/1000:.2f} km")
+    print(f"wrote {args.output}: {n_r} roads ({n_ml} multi-lane, {n_sec} with several "
+          f"lane sections), {n_j} junctions, {total/1000:.2f} km")
     if n_j == 0:
         print("NOTE: no junctions. CARLA will treat every road as isolated - "
               "vehicles will not turn between them and the traffic manager will "
               "strand them at road ends.", file=sys.stderr)
 
-    # Where CARLA will find no next lane. Checked per driving lane (-1..-k), not
-    # only lane -1, so any unlinked outer lane on a multi-lane road is caught too.
+    # Where CARLA will find no next lane. Checked per driving lane (-1..-k) and
+    # per laneSection, so an unlinked outer lane and a lane that ends inside a
+    # road are caught too.
     by_id = {int(r.get("id")): r for r in root.findall("road")}
-    driven_lanes = {
-        (rid, int(l.get("id")))
-        for rid, r in by_id.items()
-        for l in r.findall("lanes/laneSection/right/lane[@type='driving']")
-    }
-    dead = [(rid, lid) for (rid, lid), nxt in carla_lane_successors(root).items()
-            if not nxt and (rid, lid) in driven_lanes]
+    dead = carla_dead_ends(root)
+    n_secs = {rid: len(r.findall("lanes/laneSection")) for rid, r in by_id.items()}
+    inside = [d for d in dead if d[1] < n_secs[d[0]] - 1]
+    closing = sum(1 for d in inside if abs(d[3]) < 0.01)
     into_junction = sum(
-        1 for (rid, _) in dead
-        if (by_id[rid].find("link/successor") is not None
-            and by_id[rid].find("link/successor").get("elementType") == "junction"))
+        1 for (rid, k, _, _) in dead
+        if k == n_secs[rid] - 1
+        and by_id[rid].find("link/successor") is not None
+        and by_id[rid].find("link/successor").get("elementType") == "junction")
     print(f"  dead-end driving lanes as CARLA resolves them: {len(dead)} "
-          f"({into_junction} into a junction)")
+          f"({into_junction} into a junction, {len(inside)} inside a road, "
+          f"{closing} of them pocket lanes that close to width 0)")
     if into_junction:
         print(f"WARNING: {into_junction} driving lanes enter a junction that offers them "
               "no connecting road - vehicles reaching them are destroyed.",
               file=sys.stderr)
+    bad = invalid_lane_links(root)
+    print(f"  lane links into a missing lane: {len(bad)}")
+    if bad:
+        print(f"ERROR: {len(bad)} lane links lead into a lane that does not exist in the "
+              "target laneSection. LibCarla dereferences a null lane on such a link and "
+              "crashes while loading the map:", file=sys.stderr)
+        for b in bad[:20]:
+            print(f"  {b}", file=sys.stderr)
+        return 1
     return 0
 
 

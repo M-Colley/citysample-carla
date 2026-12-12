@@ -314,7 +314,9 @@ def ego_light_state(ego) -> str:
         if not ego.is_at_traffic_light():
             return "-"
         tl = ego.get_traffic_light()
-        return str(tl.get_state()).split(".")[-1] if tl else "-"
+        # At a STOP sign this is the stop-sign subsystem's hidden helper, a
+        # carla.TrafficSign without a state.
+        return str(tl.get_state()).split(".")[-1] if isinstance(tl, carla.TrafficLight) else "-"
     except RuntimeError:
         return "-"
 

@@ -73,6 +73,8 @@ TELEPORT_JUMP_M, TELEPORT_GRACE_S = 2.0, 1.5
 RESET_RADIUS_M, RESET_TRAVEL_M = 75.0, 60.0
 CORRIDOR_M, FOCUS_M = 12.0, 80.0
 CLOSE_LOOKBACK_S = 1.5
+# A car whose velocity along its heading is below -REVERSE_MPS is reversing.
+REVERSE_MPS = 0.2
 REPO = Path(__file__).resolve().parent.parent
 LOGS = REPO / "logs"
 
@@ -259,7 +261,7 @@ def run_scenario(carla, client, world, name, args):
     ]
     bpl = world.get_blueprint_library()
     bp = (bpl.filter("vehicle.lincoln.mkz*") or bpl.filter("vehicle.*"))[0]
-    spawned, info = [], {"light": tl.id, "group": sorted(gids)}
+    spawned, starts, info = [], {}, {"light": tl.id, "group": sorted(gids)}
     stop_flag, th = None, None
     try:
         hero_tf = None
@@ -285,10 +287,15 @@ def run_scenario(carla, client, world, name, args):
             tm.set_random_device_seed(7)
             for w in stops:
                 start = w.previous(40.0)[0].transform
-                v = spawn(world, bp, carla.Transform(start.location, start.rotation))
+                tf = carla.Transform(start.location, start.rotation)
+                v = spawn(world, bp, tf)
                 if v is None:
                     continue
                 spawned.append(v)
+                # The reset target is the spawn pose. Read after the settle
+                # time, it was wherever the car had driven to, sometimes
+                # inside the junction.
+                starts[v.id] = tf
                 v.set_autopilot(True, args.tm_port)
                 tm.auto_lane_change(v, False)
                 tm.ignore_lights_percentage(v, 0.0)
@@ -306,23 +313,27 @@ def run_scenario(carla, client, world, name, args):
         ):  # put autopilot cars back at their start after they cross
             import threading
 
-            starts = {v.id: v.get_transform() for v in spawned}
             stop_flag = threading.Event()
 
             def recycle():
                 while not stop_flag.wait(1.0):
-                    for v in spawned:
-                        loc = v.get_transform().location
-                        st = starts[v.id].location
-                        # A start near RESET_RADIUS_M would otherwise reset
-                        # the car every second, carrying its speed.
-                        if (
-                            math.dist((loc.x, loc.y), centre) > RESET_RADIUS_M
-                            and math.dist((loc.x, loc.y), (st.x, st.y)) > RESET_TRAVEL_M
-                        ):
-                            v.set_transform(starts[v.id])
-                            v.set_target_velocity(carla.Vector3D())
-                            v.set_target_angular_velocity(carla.Vector3D())
+                    for v in list(spawned):
+                        try:
+                            loc = v.get_transform().location
+                            st = starts[v.id].location
+                            # A start near RESET_RADIUS_M would otherwise reset
+                            # the car every second, carrying its speed.
+                            if (
+                                math.dist((loc.x, loc.y), centre) > RESET_RADIUS_M
+                                and math.dist((loc.x, loc.y), (st.x, st.y)) > RESET_TRAVEL_M
+                            ):
+                                v.set_transform(starts[v.id])
+                                v.set_target_velocity(carla.Vector3D())
+                                v.set_target_angular_velocity(carla.Vector3D())
+                        except RuntimeError:
+                            # Traffic Manager destroys a car idle for 90 s
+                            # (BLOCKED_TIME_THRESHOLD); keep recycling the rest.
+                            spawned.remove(v)
 
             th = threading.Thread(target=recycle, daemon=True)
             th.start()
@@ -623,6 +634,14 @@ def hard_brakes(rec, junction_of):
     return dict(n)
 
 
+def reversing(rec, aid, k):
+    """Whether aid moved backwards along its own heading at frame k."""
+    s = rec.series[aid]
+    r = s[min(int(np.searchsorted(s[:, 0], k)), len(s) - 1)]
+    yaw = math.radians(r[5])
+    return r[6] * math.cos(yaw) + r[7] * math.sin(yaw) < -REVERSE_MPS
+
+
 def closed_by(rec, a, b, k):
     """Which of a, b closed the gap of their contact at frame k: move one of
     them from CLOSE_LOOKBACK_S earlier to now while holding the other, and
@@ -650,7 +669,10 @@ def analyze(path, junction_of):
     for (a, b), (tag, k) in vvc.items():
         if tag.startswith("mass-carla"):
             who = closed_by(rec, a, b, k)
-            mass_carla_by["neither" if who is None else rec.kinds[who]] += 1
+            label = "neither" if who is None else rec.kinds[who]
+            if who is not None and reversing(rec, who, k):
+                label += " reversing"
+            mass_carla_by[label] += 1
     by = collections.defaultdict(lambda: {"n": 0, "long": 0, "seconds": 0.0})
     for e in eps:
         b = by[e["cause"]]

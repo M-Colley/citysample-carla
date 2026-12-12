@@ -52,6 +52,9 @@ public:
     void PublishParkedEnvironmentObjects(const TArray<FParkedEntityRecord> &Records);
 
     void AddConsoleStreamingPin(const FVector &WorldLocationCm, float RadiusCm);
+    /// Streams the World Partition cells along a segment and blocks until they are
+    /// active (carla.Streaming.RayAutoStream). Runs before CARLA's ray casts.
+    void StreamAlongSegment(UWorld *World, const FVector &Start, const FVector &End);
     void ClearConsoleStreamingPins();
 
 private:
@@ -75,6 +78,15 @@ private:
 
     TMap<FObjectKey, TWeakObjectPtr<UWorldPartitionStreamingSourceComponent>> AttachedAnchorComponents;
     TArray<TWeakObjectPtr<AActor>> ConsolePinActors;
+    struct FRayPin
+    {
+        TWeakObjectPtr<AActor> Actor;
+        double ExpiresAt = 0.0;
+    };
+    /// Streaming sources placed for ray casts, removed after RayStreamKeepSeconds.
+    TArray<FRayPin> RayPins;
+    bool bRayHookInstalled = false;
+    int32 RayStreamBlocks = 0;
     double LastAnchorScanTime = -10.0;
 
     IConsoleObject *CmdPin = nullptr;

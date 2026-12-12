@@ -16,6 +16,7 @@
 class ATrafficLightBase;
 class ATrafficLightGroup;
 class UTrafficLightComponent;
+class UTrafficLightController;
 struct FZoneGraphTrafficLaneData;
 
 /// Runs in EndPhysics immediately BEFORE UMassTrafficUpdateIntersectionsProcessor
@@ -38,6 +39,10 @@ protected:
 private:
     FMassEntityQuery IntersectionQuery;
     TSet<FMassEntityHandle> RepairedIntersections;
+    /// Seconds each signalised intersection has waited with its period expired.
+    TMap<FMassEntityHandle, float> ExpiredPeriodSeconds;
+    int32 ForcedPeriodAdvances = 0;
+    int32 ReleasedHeldPeriods = 0;
     TWeakObjectPtr<UWorld> ActuatedWorld;
 };
 
@@ -88,6 +93,8 @@ private:
         FMassEntityHandle IntersectionEntity;
         int32 TrafficLightIndex = INDEX_NONE;
         TArray<FZoneGraphTrafficLaneData *> ControlledLanes;
+        /// CARLA stop line points, one per lane of the light's trigger volume.
+        TArray<FVector> StopLinePoints;
         double YellowStartedWorldTime = -100.0;
         double HoldYellowUntilWorldTime = -1.0;
     };
@@ -119,6 +126,22 @@ private:
                                  FMassExecutionContext &Context);
     void SetManagedGroupsFrozen(bool bFreeze);
     void ApplyDuplicatePoleVisibility(bool bHideDuplicates);
+    /// Mode 2 pedestrian minimum green (carla.MassBridge.CrosswalkMinGreen).
+    void ApplyCrosswalkMinimumGreen();
+    void RestoreCrosswalkTiming();
+
+    struct FOriginalControllerTimes
+    {
+        TWeakObjectPtr<UTrafficLightController> Controller;
+        float Green = 0.0f;
+        float Yellow = 0.0f;
+        float Red = 0.0f;
+    };
+    /// CARLA controller times before ApplyCrosswalkMinimumGreen changed them.
+    TMap<FObjectKey, FOriginalControllerTimes> OriginalControllerTimes;
+    /// Bindings generation, walk speed and margin of the last application.
+    FVector3f AppliedCrosswalkTimingKey = FVector3f(-1.0f);
+    int32 BindingsGeneration = 0;
 
     FMassEntityQuery IntersectionQuery;
 
@@ -126,6 +149,8 @@ private:
     TArray<FBoundIntersectionInfo> BoundIntersections;
     TSet<TWeakObjectPtr<ATrafficLightGroup>> ManagedGroups;
     TSet<FObjectKey> ResizedTriggerBoxes;
+    /// Stop line point of each CARLA trigger box, taken before the box is resized.
+    TMap<FObjectKey, FVector> BoxStopPoints;
     TWeakObjectPtr<UWorld> BoundWorld;
     int32 BoundCarlaLightCount = 0;
     int32 BoundMassIntersectionCount = 0;

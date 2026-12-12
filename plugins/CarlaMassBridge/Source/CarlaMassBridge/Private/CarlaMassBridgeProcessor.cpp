@@ -39,13 +39,16 @@ namespace
            "  1: on"),
       ECVF_Default);
 
-  // A hard ceiling. Every proxy costs a registry entry and a slot in every
-  // world snapshot the server broadcasts, so an uncapped sweep on Big City
-  // would be a self-inflicted denial of service.
+  // Every proxy costs a registry entry and a slot in every world snapshot.
+  // Mirroring all 1,250 Mass vehicles and 2,500 MassCrowd pedestrians on
+  // Small_City_LVL ran at 29.7-30.8 Hz, against 28.5-36.6 Hz with the former
+  // 150/100 caps, so the default mirrors everything. A positive value keeps
+  // the entities nearest the hero.
   static TAutoConsoleVariable<int32> CVarCarlaMassBridgeMax(
       TEXT("carla.MassBridge.MaxProxies"),
-      150,
-      TEXT("Maximum number of Mass VEHICLES mirrored per frame."),
+      -1,
+      TEXT("Maximum number of Mass VEHICLES mirrored per frame, nearest the hero first. "
+           "Negative (default) mirrors every vehicle; 0 removes all proxies."),
       ECVF_Default);
 
   // Pedestrians get their own budget rather than sharing one. City Sample runs
@@ -53,8 +56,9 @@ namespace
   // filled up with pedestrians and the traffic vanished from get_actors().
   static TAutoConsoleVariable<int32> CVarCarlaMassBridgeMaxWalkers(
       TEXT("carla.MassBridge.MaxWalkers"),
-      100,
-      TEXT("Maximum number of MassCrowd pedestrians mirrored per frame."),
+      -1,
+      TEXT("Maximum number of MassCrowd pedestrians mirrored per frame, nearest the hero "
+           "first. Negative (default) mirrors every pedestrian; 0 mirrors none."),
       ECVF_Default);
 }
 
@@ -131,7 +135,8 @@ void UCarlaMassBridgeProcessor::Execute(FMassEntityManager &EntityManager,
         return;
     }
 
-    const int32 MaxProxies = FMath::Max(0, CVarCarlaMassBridgeMax.GetValueOnGameThread());
+    const int32 MaxProxiesSetting = CVarCarlaMassBridgeMax.GetValueOnGameThread();
+    const int32 MaxProxies = MaxProxiesSetting < 0 ? MAX_int32 : MaxProxiesSetting;
     if (MaxProxies == 0)
     {
         Bridge->RemoveAllProxies();
@@ -233,7 +238,8 @@ void UCarlaMassBridgeProcessor::Execute(FMassEntityManager &EntityManager,
         }
     }
 
-    const int32 WalkerBudget = FMath::Max(0, CVarCarlaMassBridgeMaxWalkers.GetValueOnGameThread());
+    const int32 WalkerSetting = CVarCarlaMassBridgeMaxWalkers.GetValueOnGameThread();
+    const int32 WalkerBudget = WalkerSetting < 0 ? MAX_int32 : WalkerSetting;
     if (WalkerBudget > 0)
     {
         TArray<FCandidate> CrowdCandidates;

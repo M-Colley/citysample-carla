@@ -17,6 +17,9 @@
 #include "CarlaMassBridgeSubsystem.generated.h"
 
 class UCarlaEpisode;
+class FCarlaActor;
+struct FActorDescription;
+enum class EProxyRequest : uint8;
 
 /// Mirrors Epic's MassTraffic entities into CARLA's actor registry.
 ///
@@ -40,10 +43,13 @@ class UCarlaEpisode;
 ///
 /// LIMITS (read before enabling)
 /// -----------------------------
-///  * These proxies are READ-ONLY. Control calls on them do not fail loudly:
-///    FVehicleActor::SetActorAutopilot has an empty dormant branch and still
-///    returns Success, and ApplyControlToVehicle writes to FActorData that this
-///    subsystem overwrites on the next frame. Treat them as observations.
+///  * Control depends on `carla.MassBridge.ProxyControl`. At 0 the proxies are
+///    read-only: control calls write FActorData that this subsystem overwrites
+///    on the next frame, and destroy() answers an error. At 1 destroy() recycles
+///    the Mass vehicle or removes the pedestrian. At 2 (default) the first call
+///    that changes a proxy replaces it by a stock CARLA vehicle or walker with
+///    the same actor id (role_name=mass_handover) and the Mass entity is
+///    recycled or removed.
 ///  * Disabled by default. Enable with `carla.MassBridge.Enable 1`, which is
 ///    read every frame so it can be flipped at runtime; turning it off
 ///    deregisters every proxy, returning the registry to its baseline.
@@ -119,6 +125,12 @@ public:
     void RemoveAllProxies();
 
     int32 NumProxies() const { return EntityToActorId.Num(); }
+
+    /// Answer a UCarlaEpisode::ExternalProxyHandler request for proxy @a ActorId.
+    /// Destroy removes the proxy and its Mass entity (CVar ProxyControl >= 1).
+    /// TakeControl hands the proxy over to a stock CARLA actor (ProxyControl 2).
+    /// Returns true when the request was carried out.
+    bool HandleProxyRequest(uint32 ActorId, EProxyRequest Request);
     int32 NumExportedObstacles() const { return CarlaActorToObstacleEntity.Num(); }
 
 private:
@@ -132,6 +144,25 @@ private:
     };
 
     UCarlaEpisode *GetEpisode() const;
+
+    /// Install / remove this subsystem as the episode's ExternalProxyHandler.
+    void BindProxyHandler();
+    void UnbindProxyHandler();
+
+    /// Replace the proxy by a stock CARLA actor with the same id, then recycle
+    /// or remove the Mass entity. False leaves proxy and entity untouched.
+    bool HandOver(uint32 ActorId);
+
+    /// Drop the proxy's registry entry (and its sleeping children) and both maps.
+    void ForgetProxy(UCarlaEpisode &Episode, uint32 ActorId);
+
+    /// Take a Mass entity out of play: recycle a traffic vehicle, destroy a
+    /// pedestrian. Deferred to Tick while Mass is processing.
+    void RemoveMassEntity(FMassEntityHandle Entity, bool bWalker);
+
+    /// Stock blueprint of the CARLA actor that replaces a proxy.
+    bool MakeHandoverDescription(const UCarlaEpisode &Episode, const FCarlaActor &Proxy,
+                                 FActorDescription &OutDescription);
     FCachedMeshShape ResolveEntityShape(EProxyKind Kind, const FEntityShapeHint &Shape);
     void SyncCarlaObstaclesToMass();
     void RemoveAllObstacleEntities();
@@ -140,6 +171,23 @@ private:
 
     /// Mass entity -> CARLA actor id.
     TMap<FMassEntityHandle, uint32> EntityToActorId;
+
+    /// CARLA actor id -> Mass entity, the reverse of EntityToActorId.
+    TMap<uint32, FMassEntityHandle> ActorIdToEntity;
+
+    /// Episode whose ExternalProxyHandler points at this subsystem.
+    TWeakObjectPtr<UCarlaEpisode> BoundEpisode;
+
+    /// Entities whose removal was requested while Mass was processing.
+    struct FPendingRemoval
+    {
+        FMassEntityHandle Entity;
+        bool bWalker = false;
+    };
+    TArray<FPendingRemoval> PendingRemovals;
+
+    /// Half extents (cm, length >= width) of the stock vehicle blueprints, by id.
+    TMap<FString, FVector2D> BlueprintExtentCache;
 
     /// Cached bounds and semantic tags per UMassRepresentationSubsystem StaticMeshDescIndex.
     TMap<int32, FCachedMeshShape> StaticMeshDescShapeCache;

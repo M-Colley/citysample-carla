@@ -49,8 +49,10 @@ several plausible-looking encodings silently produce nothing):
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import math
+import re
 import sys
 import xml.etree.ElementTree as ET
 from collections import defaultdict
@@ -174,72 +176,201 @@ def road_point_at_s(road: ET.Element, s_target: float) -> tuple[float, float, fl
     return geom_at_local(chosen, s_target - float(chosen.get("s", 0.0)))
 
 
+def elevation_records(road: ET.Element) -> list[ET.Element]:
+    """The road's elevationProfile records, in increasing s."""
+    return road.findall("elevationProfile/elevation")
+
+
+def elevation_at(records: list[ET.Element], s_target: float) -> float:
+    """Reference-line height (m) at `s_target` from `elevation_records`, 0 without any."""
+    z = 0.0
+    for el in records:
+        s0 = float(el.get("s", 0.0))
+        if s0 > s_target + 1e-9:
+            break
+        z = _cubic(el, s_target - s0)
+    return z
+
+
+def road_elevation_at_s(road: ET.Element, s_target: float) -> float:
+    """Reference-line height (m) at `s_target` along `road`."""
+    return elevation_at(elevation_records(road), s_target)
+
+
 def odr_lateral_point(rx: float, ry: float, rhdg: float, t: float) -> tuple[float, float]:
     """World (x, y) in OpenDRIVE metres at lateral offset `t` (+left, -right),
     matching MapBuilder::ComputeSignalTransform + DirectedPoint::ApplyLateralOffset."""
     return (rx - t * math.sin(rhdg), ry + t * math.cos(rhdg))
 
 
+def _cubic(el: ET.Element, ds: float) -> float:
+    """Value of an OpenDRIVE a + b*ds + c*ds^2 + d*ds^3 record."""
+    a, b, c, d = (float(el.get(k, 0.0)) for k in "abcd")
+    return a + ds * (b + ds * (c + ds * d))
+
+
+def road_lane_state(road: ET.Element, s: float) -> tuple[float, int, list[float], list[float]]:
+    """Carriageway at road position `s`: (laneOffset, number of driving right
+    lanes, widths of the driving right lanes with a width record, widths of the
+    driving left lanes with one).
+
+    A road with pockets has several laneSections and cubic widths and offsets
+    (roadnetwork_to_xodr.emit_pocket_lanes), so which lanes exist, and how wide
+    they are, depends on s. For a plain road this returns what reading the
+    first laneSection's `a` coefficients returned before.
+    """
+    lanes = road.find("lanes")
+    if lanes is None:
+        return 0.0, 0, [], []
+    secs = lanes.findall("laneSection")
+    if not secs:
+        return 0.0, 0, [], []
+    sec = secs[0]
+    for cand in secs:
+        if float(cand.get("s", 0.0)) <= s + 1e-6:
+            sec = cand
+    s_sec = float(sec.get("s", 0.0))
+
+    def width_at(lane: ET.Element) -> float | None:
+        recs = lane.findall("width")
+        if not recs:
+            return None
+        rec = recs[0]
+        for r in recs:
+            if s_sec + float(r.get("sOffset", 0.0)) <= s + 1e-6:
+                rec = r
+        return _cubic(rec, max(0.0, s - s_sec - float(rec.get("sOffset", 0.0))))
+
+    offs = lanes.findall("laneOffset")
+    lo = 0.0
+    if offs:
+        rec = offs[0]
+        for o in offs:
+            if float(o.get("s", 0.0)) <= s + 1e-6:
+                rec = o
+        lo = _cubic(rec, max(0.0, s - float(rec.get("s", 0.0))))
+    right = [l for l in sec.findall("right/lane") if l.get("type") == "driving"]
+    left = [l for l in sec.findall("left/lane") if l.get("type") == "driving"]
+    return (lo, len(right),
+            [w for w in map(width_at, right) if w is not None],
+            [w for w in map(width_at, left) if w is not None])
+
+
+def constant_carriageway(road: ET.Element) -> bool:
+    """True if the road's lanes and laneOffset do not change along s: one
+    laneSection, at most one laneOffset record and one width record per lane,
+    each with b = c = d = 0. A pocket road fails this even with one section,
+    because its pocket lane's width is a cubic."""
+    lanes = road.find("lanes")
+    if lanes is None:
+        return True
+    secs = lanes.findall("laneSection")
+    recs = lanes.findall("laneOffset")
+    if len(secs) > 1 or len(recs) > 1:
+        return False
+    for sec in secs:
+        for lane in sec.findall("left/lane") + sec.findall("right/lane"):
+            ws = lane.findall("width")
+            if len(ws) > 1:
+                return False
+            recs += ws
+    return all(float(r.get(k, 0.0)) == 0.0 for r in recs for k in "bcd")
+
+
 class RoadSurfaceGrid:
     """Spatial index of all driving-lane carriageways in the OpenDRIVE file so a
-    spawned signal or stop-sign pole is never placed on any road surface."""
+    spawned signal or stop-sign pole is never placed on any road surface.
+
+    Each piece keeps its reference-line heights. Given the pole's ground height,
+    min_clearance ignores carriageways more than LEVEL_M above or below it, so a
+    freeway viaduct over the kerb does not push a pole away from its road."""
 
     CELL_M = 15.0
+    LEVEL_M = 4.5
 
     def __init__(self, root: ET.Element):
-        self.grid: dict[tuple[int, int], list[tuple[float, float, float, float, float]]] = defaultdict(list)
+        self.grid: dict[tuple[int, int], list[tuple[float, ...]]] = defaultdict(list)
         cell = self.CELL_M
         for road in root.findall("road"):
-            ls = road.find("lanes/laneSection")
-            if ls is None:
+            if road.find("lanes/laneSection") is None:
                 continue
-            lo_el = road.find("lanes/laneOffset")
-            lo = float(lo_el.get("a")) if lo_el is not None else 0.0
-            right_w = sum(
-                float(l.find("width").get("a"))
-                for l in ls.findall("right/lane")
-                if l.get("type") == "driving" and l.find("width") is not None
-            )
-            left_w = sum(
-                float(l.find("width").get("a"))
-                for l in ls.findall("left/lane")
-                if l.get("type") == "driving" and l.find("width") is not None
-            )
+            if not constant_carriageway(road):
+                self._add_varying_road(road)
+                continue
+            lo, _, rw, lw = road_lane_state(road, 0.0)
+            right_w, left_w = sum(rw), sum(lw)
             if right_w + left_w <= 0.0:
                 continue
             t_mid = lo + 0.5 * (left_w - right_w)
             hw = 0.5 * (left_w + right_w)
-            pts: list[tuple[float, float]] = []
+            elev = elevation_records(road)
+            pts: list[tuple[float, float, float]] = []
             for g in road.findall("planView/geometry"):
                 glen = max(0.0, float(g.get("length", 0.0)))
+                g_s = float(g.get("s", 0.0))
                 steps = max(1, int(math.ceil(glen / 2.5)))
                 start_k = 0 if not pts else 1
                 for k in range(start_k, steps + 1):
                     rx, ry, rhdg = geom_at_local(g, glen * k / steps)
-                    pts.append(odr_lateral_point(rx, ry, rhdg, t_mid))
-            for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+                    pts.append((*odr_lateral_point(rx, ry, rhdg, t_mid),
+                                elevation_at(elev, g_s + glen * k / steps)))
+            for (x0, y0, z0), (x1, y1, z1) in zip(pts, pts[1:]):
                 pad = hw + 3.0
                 c0x = int(math.floor((min(x0, x1) - pad) / cell))
                 c1x = int(math.floor((max(x0, x1) + pad) / cell))
                 c0y = int(math.floor((min(y0, y1) - pad) / cell))
                 c1y = int(math.floor((max(y0, y1) + pad) / cell))
-                seg = (x0, y0, x1, y1, hw)
+                seg = (x0, y0, x1, y1, hw, z0, z1)
                 for cx in range(c0x, c1x + 1):
                     for cy in range(c0y, c1y + 1):
                         self.grid[(cx, cy)].append(seg)
 
-    def min_clearance(self, px: float, py: float) -> float:
-        """Signed distance outside the nearest driving lane (> 0 means clear of all lanes)."""
+    def _add_varying_road(self, road: ET.Element) -> None:
+        """Roads with pockets: the carriageway changes along s, so sample it
+        every 2.5 m and store each piece with its own centre line and half
+        width (the wider of its two ends)."""
+        cell = self.CELL_M
+        length = float(road.get("length", 0.0))
+        n = max(1, math.ceil(length / 2.5))
+        elev = elevation_records(road)
+        pts = []
+        for k in range(n + 1):
+            sk = length * k / n
+            lo, _, rw, lw = road_lane_state(road, sk)
+            if sum(rw) + sum(lw) <= 0.0:
+                pts.append(None)
+                continue
+            rx, ry, rhdg = road_point_at_s(road, sk)
+            x, y = odr_lateral_point(rx, ry, rhdg, lo + 0.5 * (sum(lw) - sum(rw)))
+            pts.append((x, y, 0.5 * (sum(lw) + sum(rw)), elevation_at(elev, sk)))
+        for a, b in itertools.pairwise(pts):
+            if a is None or b is None:
+                continue
+            hw = max(a[2], b[2])
+            pad = hw + 3.0
+            c0x = math.floor((min(a[0], b[0]) - pad) / cell)
+            c1x = math.floor((max(a[0], b[0]) + pad) / cell)
+            c0y = math.floor((min(a[1], b[1]) - pad) / cell)
+            c1y = math.floor((max(a[1], b[1]) + pad) / cell)
+            seg = (a[0], a[1], b[0], b[1], hw, a[3], b[3])
+            for cx in range(c0x, c1x + 1):
+                for cy in range(c0y, c1y + 1):
+                    self.grid[(cx, cy)].append(seg)
+
+    def min_clearance(self, px: float, py: float, pz: float | None = None) -> float:
+        """Signed distance outside the nearest driving lane (> 0 means clear of all lanes).
+        With the ground height `pz`, only lanes within LEVEL_M of it count."""
         cell = self.CELL_M
         best = float("inf")
         for seg in self.grid.get((int(math.floor(px / cell)), int(math.floor(py / cell))), ()):
-            x0, y0, x1, y1, hw = seg
+            x0, y0, x1, y1, hw, z0, z1 = seg
             dx, dy = x1 - x0, y1 - y0
             dd = dx * dx + dy * dy
             mu = 0.0 if dd <= 1e-12 else max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / dd))
+            if pz is not None and abs(z0 + mu * (z1 - z0) - pz) > self.LEVEL_M:
+                continue
             dist = math.hypot(px - (x0 + mu * dx), py - (y0 + mu * dy)) - hw
-            if dist < best:
-                best = dist
+            best = min(best, dist)
         return best
 
 
@@ -281,7 +412,8 @@ def clear_curb_pose(host: Approach, surface_grid: RoadSurfaceGrid | None,
     steps = int(round(max_extra_m / 0.5))
     best_pose = (s_default, t_base)
     rx0, ry0, rhdg0 = road_point_at_s(host.road, s_default)
-    best_clear = surface_grid.min_clearance(*odr_lateral_point(rx0, ry0, rhdg0, t_base))
+    best_clear = surface_grid.min_clearance(*odr_lateral_point(rx0, ry0, rhdg0, t_base),
+                                            road_elevation_at_s(host.road, s_default))
     if best_clear >= min_margin:
         return best_pose
 
@@ -292,9 +424,10 @@ def clear_curb_pose(host: Approach, surface_grid: RoadSurfaceGrid | None,
         else:
             s_cand = max(0.0, host.length - back)
         rx, ry, rhdg = road_point_at_s(host.road, s_cand)
-        for k in range(0, steps + 1):
+        z = road_elevation_at_s(host.road, s_cand)
+        for k in range(steps + 1):
             cand_t = t_base - 0.5 * k
-            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t))
+            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t), z)
             if clr >= min_margin:
                 return (s_cand, cand_t)
             if clr > best_clear:
@@ -306,9 +439,10 @@ def clear_curb_pose(host: Approach, surface_grid: RoadSurfaceGrid | None,
     for back in setbacks:
         s_cand = max(0.0, host.length - back)
         rx, ry, rhdg = road_point_at_s(host.road, s_cand)
-        for k in range(0, steps + 1):
+        z = road_elevation_at_s(host.road, s_cand)
+        for k in range(steps + 1):
             cand_t = t_left_base + 0.5 * k
-            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t))
+            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t), z)
             if clr >= min_margin:
                 return (s_cand, cand_t)
             if clr > best_clear:
@@ -320,8 +454,20 @@ def clear_curb_pose(host: Approach, surface_grid: RoadSurfaceGrid | None,
 class Approach:
     """One road arriving at a junction, at whichever end links to it."""
 
-    __slots__ = ("road", "road_id", "junction", "at_end", "x", "y", "hdg",
-                 "length", "n_lanes", "lane_offset", "lane_width", "right_width")
+    __slots__ = (
+        "at_end",
+        "hdg",
+        "junction",
+        "lane_offset",
+        "lane_width",
+        "length",
+        "n_lanes",
+        "right_width",
+        "road",
+        "road_id",
+        "x",
+        "y",
+    )
 
     def __init__(self, road, road_id, junction, at_end, x, y, hdg,
                  length, n_lanes, lane_offset, lane_width, right_width=None):
@@ -335,6 +481,20 @@ class Approach:
         self.lane_offset = lane_offset
         self.lane_width = lane_width
         self.right_width = (n_lanes * lane_width) if right_width is None else right_width
+
+
+def synthetic_junctions(root: ET.Element) -> dict[str, str]:
+    """{junction id: 'fk' | 'mg' | 'br'} for the junctions that
+    zonegraph_to_roadnetwork.py adds where lanes fork (fk), merge (mg) or
+    mix both (br) outside a real intersection. Their <junction name> ends in
+    _fk<N>, _mg<N> or _br<N>. They carry no light and no stop sign: a fork has
+    no conflicting traffic, a merge may only get the yield below."""
+    out = {}
+    for j in root.findall("junction"):
+        m = re.search(r"_(fk|mg|br)\d+$", j.get("name", ""))
+        if m:
+            out[j.get("id")] = m.group(1)
+    return out
 
 
 def collect_approaches(root: ET.Element) -> list[Approach]:
@@ -353,25 +513,19 @@ def collect_approaches(root: ET.Element) -> list[Approach]:
             continue
         length = float(road.get("length", 0.0))
 
-        ls = road.find("lanes/laneSection")
-        if ls is None:
+        # The carriageway AT the end that meets the junction: a road with a
+        # pocket has a different lane count there than at its start.
+        lane_offset, n_driving, widths, _ = road_lane_state(road, length)
+        if not n_driving:
             continue
-        right = ls.findall("right/lane")
-        driving = [l for l in right if l.get("type") == "driving"]
-        if not driving:
-            continue
-        widths = [float(l.find("width").get("a")) for l in driving
-                  if l.find("width") is not None]
         lane_width = widths[0] if widths else 4.0
-        right_width = sum(widths) if widths else (len(driving) * lane_width)
-        lo = road.find("lanes/laneOffset")
-        lane_offset = float(lo.get("a")) if lo is not None else 0.0
+        right_width = sum(widths) if widths else (n_driving * lane_width)
 
         succ = road.find("link/successor")
         if succ is not None and succ.get("elementType") == "junction":
             x, y, hdg = geom_end(geoms[-1])
             out.append(Approach(road, road.get("id"), succ.get("elementId"),
-                                True, x, y, hdg, length, len(driving),
+                                True, x, y, hdg, length, n_driving,
                                 lane_offset, lane_width, right_width))
     return out
 
@@ -620,7 +774,8 @@ def clear_curb_pose_at_start(road: ET.Element, length: float,
     steps = int(round(max_extra_m / 0.5))
     best_pose = (s_default, t_base)
     rx0, ry0, rhdg0 = road_point_at_s(road, s_default)
-    best_clear = surface_grid.min_clearance(*odr_lateral_point(rx0, ry0, rhdg0, t_base))
+    best_clear = surface_grid.min_clearance(*odr_lateral_point(rx0, ry0, rhdg0, t_base),
+                                            road_elevation_at_s(road, s_default))
     if best_clear >= min_margin:
         return best_pose
 
@@ -628,9 +783,10 @@ def clear_curb_pose_at_start(road: ET.Element, length: float,
     for fwd in offsets:
         s_cand = min(max(1.0, fwd), max(1.0, length - 1.5))
         rx, ry, rhdg = road_point_at_s(road, s_cand)
-        for k in range(0, steps + 1):
+        z = road_elevation_at_s(road, s_cand)
+        for k in range(steps + 1):
             cand_t = t_base - 0.5 * k
-            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t))
+            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t), z)
             if clr >= min_margin:
                 return (s_cand, cand_t)
             if clr > best_clear:
@@ -641,9 +797,10 @@ def clear_curb_pose_at_start(road: ET.Element, length: float,
     for fwd in offsets:
         s_cand = min(max(1.0, fwd), max(1.0, length - 1.5))
         rx, ry, rhdg = road_point_at_s(road, s_cand)
-        for k in range(0, steps + 1):
+        z = road_elevation_at_s(road, s_cand)
+        for k in range(steps + 1):
             cand_t = t_left_base + 0.5 * k
-            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t))
+            clr = surface_grid.min_clearance(*odr_lateral_point(rx, ry, rhdg, cand_t), z)
             if clr >= min_margin:
                 return (s_cand, cand_t)
             if clr > best_clear:
@@ -654,7 +811,8 @@ def clear_curb_pose_at_start(road: ET.Element, length: float,
 
 def emit_stop_signs(root: ET.Element, approaches, signalised_junctions,
                     surface_grid: RoadSurfaceGrid | None = None,
-                    emit_yields: bool = True):
+                    emit_yields: bool = True,
+                    synthetic: dict[str, str] | None = None):
     """Emit kerbside priority signs (Stop `206` and Yield `205`) at unsignalised
     junctions, with `<signalReference>` on sibling parallel lanes:
 
@@ -666,9 +824,10 @@ def emit_stop_signs(root: ET.Element, approaches, signalised_junctions,
       corridor flows freely.
     - Multi-arm urban unsignalised intersections receive Stop signs (`206`)."""
     roads_by_id = {r.get("id"): r for r in root.findall("road")}
+    synthetic = synthetic or {}
     by_junc: dict[str, list[Approach]] = defaultdict(list)
     for a in approaches:
-        if a.junction not in signalised_junctions:
+        if a.junction not in signalised_junctions and synthetic.get(a.junction) != "fk":
             by_junc[a.junction].append(a)
 
     n_stop = n_stop_ref = n_stop_junc = 0
@@ -700,8 +859,12 @@ def emit_stop_signs(root: ET.Element, approaches, signalised_junctions,
             free_indices = [i for i, (is_mw, spd) in enumerate(side_meta)
                             if is_mw and spd >= 80 and spd == max_spd]
             if not free_indices:
+                # Fastest side first; at equal speed the motorway side (a
+                # 50 km/h ramp beside a 50 km/h town road keeps the priority
+                # it had at 60 km/h), then the side with more lanes.
                 best_i = max(range(len(sides)),
-                             key=lambda i: (side_meta[i][1], len(sides[i]["members"])))
+                             key=lambda i: (side_meta[i][1], side_meta[i][0],
+                                            len(sides[i]["members"])))
                 free_indices = [best_i]
             elif len(free_indices) == len(sides) and len(sides) >= 2:
                 mean_hdg = sides[0]["hdg"]
@@ -727,6 +890,10 @@ def emit_stop_signs(root: ET.Element, approaches, signalised_junctions,
                     yield_i = 0 if l0 < l1 else 1
                 actions[yield_i] = "yield"
                 actions[1 - yield_i] = "free"
+
+        if jid in synthetic:
+            # Merge: only the yield rules above apply, never a stop sign.
+            actions = ["free" if a == "stop" else a for a in actions]
 
         j_had_stop = j_had_yield = False
         for side, act in zip(sides, actions):
@@ -828,13 +995,11 @@ def emit_speed_limits(root: ET.Element,
         length = float(road.get("length", 0.0))
         if length < 12.0:
             continue
-        ls = road.find("lanes/laneSection")
-        if ls is None:
+        s_ref = min(6.0, 0.35 * length)
+        lane_offset, n_driving, widths, _ = road_lane_state(road, s_ref)
+        if not n_driving:
             continue
-        driving = [l for l in ls.findall("right/lane") if l.get("type") == "driving"]
-        if not driving:
-            continue
-        _, spd = road_speed_info(road)
+        rtype, spd = road_speed_info(road)
         snap_spd = min(VALID_CARLA_SPEEDS_KMH, key=lambda v: abs(v - spd))
 
         pred = road.find("link/predecessor")
@@ -853,22 +1018,19 @@ def emit_speed_limits(root: ET.Element,
         if not need_sign:
             continue
 
-        widths = [float(l.find("width").get("a")) for l in driving if l.find("width") is not None]
         lane_width = widths[0] if widths else 4.0
-        right_width = sum(widths) if widths else (len(driving) * lane_width)
-        lo = road.find("lanes/laneOffset")
-        lane_offset = float(lo.get("a")) if lo is not None else 0.0
-        s_ref = min(6.0, 0.35 * length)
+        right_width = sum(widths) if widths else (n_driving * lane_width)
         x0, y0, hdg0 = road_point_at_s(road, s_ref)
         candidates.append({
             "road": road,
             "road_id": road.get("id"),
             "length": length,
-            "n_lanes": len(driving),
+            "n_lanes": n_driving,
             "lane_offset": lane_offset,
             "lane_width": lane_width,
             "right_width": right_width,
             "speed_kmh": snap_spd,
+            "road_type": rtype,
             "x": x0,
             "y": y0,
             "hdg": hdg0,
@@ -878,7 +1040,8 @@ def emit_speed_limits(root: ET.Element,
     if not has_explicit_type:
         return 0, 0
 
-    # Group parallel corridor lanes with the same speed limit at their start.
+    # Group parallel corridor lanes with the same speed limit and road type at
+    # their start (a 50 km/h ramp never shares a pole with a 50 km/h street).
     same_way = math.radians(25)
     groups: list[dict] = []
     claimed: set[str] = set()
@@ -887,7 +1050,7 @@ def emit_speed_limits(root: ET.Element,
             continue
         near = [(math.hypot(c["x"] - g["host"]["x"], c["y"] - g["host"]["y"]), i)
                 for i, g in enumerate(groups)
-                if g["speed_kmh"] == c["speed_kmh"]
+                if (g["speed_kmh"], g["road_type"]) == (c["speed_kmh"], c["road_type"])
                 and abs(_ang_diff(c["hdg"], g["hdg"])) < same_way]
         near = [(d, i) for d, i in near if d <= SIDE_JOIN_M]
         if near:
@@ -896,16 +1059,17 @@ def emit_speed_limits(root: ET.Element,
             claimed.add(c["road_id"])
             continue
         members = [b for b in candidates if b["road_id"] not in claimed
-                   and b["speed_kmh"] == c["speed_kmh"]
+                   and (b["speed_kmh"], b["road_type"]) == (c["speed_kmh"], c["road_type"])
                    and abs(_ang_diff(b["hdg"], c["hdg"])) < same_way
                    and math.hypot(b["x"] - c["x"], b["y"] - c["y"]) <= SIDE_RADIUS_M]
         claimed.update(m["road_id"] for m in members)
-        groups.append({"members": members, "hdg": c["hdg"], "speed_kmh": c["speed_kmh"], "host": members[0]})
+        groups.append({"members": members, "hdg": c["hdg"], "speed_kmh": c["speed_kmh"],
+                       "road_type": c["road_type"], "host": members[0]})
 
     # Pick rightmost kerbside host per corridor group, and suppress duplicate
     # physical poles within 25 m along the same direction (while still giving
     # inner/nearby lanes a <signalReference> trigger box!).
-    placed_poles: list[tuple[int, float, float, float, str]] = []
+    placed_poles: list[tuple[int, str, float, float, float, str]] = []
     n_sig = n_ref = 0
     for g in groups:
         sin_h, cos_h = math.sin(g["hdg"]), math.cos(g["hdg"])
@@ -916,8 +1080,8 @@ def emit_speed_limits(root: ET.Element,
         kmh = g["speed_kmh"]
 
         reuse_sid = None
-        for p_kmh, px, py, phdg, psid in placed_poles:
-            if p_kmh == kmh and abs(_ang_diff(host["hdg"], phdg)) < same_way and math.hypot(host["x"] - px, host["y"] - py) <= 22.0:
+        for p_kmh, p_type, px, py, phdg, psid in placed_poles:
+            if (p_kmh, p_type) == (kmh, g["road_type"]) and abs(_ang_diff(host["hdg"], phdg)) < same_way and math.hypot(host["x"] - px, host["y"] - py) <= 22.0:
                 reuse_sid = psid
                 break
 
@@ -940,7 +1104,7 @@ def emit_speed_limits(root: ET.Element,
                 hOffset="0.0", pitch="0.0", roll="0.0")
             ET.SubElement(sig, "validity",
                           fromLane=f"-{host['n_lanes']}", toLane="-1")
-            placed_poles.append((kmh, host["x"], host["y"], host["hdg"], sid))
+            placed_poles.append((kmh, g["road_type"], host["x"], host["y"], host["hdg"], sid))
             n_sig += 1
             target_sid = sid
             ref_members = [m for m in g["members"] if m["road_id"] != host["road_id"]]
@@ -1258,8 +1422,8 @@ def selftest() -> int:
                 fails.append(f"stop sign {sg.get('id')} overlaps a driving lane")
 
     # Freeway unsignalised merge: mainline (>= 80 km/h) flows freely without any
-    # sign, while the 60 km/h on-ramp receives a Yield sign (`205`).
-    fwy_xml = f"""
+    # sign, while the 50 km/h on-ramp receives a Yield sign (`205`).
+    fwy_xml = """
       <road name="main" length="50.0" id="1" junction="-1">
         <link><successor elementType="junction" elementId="9"/></link>
         <type s="0.0" type="motorway"><speed max="90" unit="km/h"/></type>
@@ -1273,7 +1437,7 @@ def selftest() -> int:
       </road>
       <road name="ramp" length="50.0" id="2" junction="-1">
         <link><successor elementType="junction" elementId="9"/></link>
-        <type s="0.0" type="motorway"><speed max="60" unit="km/h"/></type>
+        <type s="0.0" type="motorway"><speed max="50" unit="km/h"/></type>
         <planView><geometry s="0.0" x="-48.0" y="-15.0" hdg="0.30" length="50.0">
           <paramPoly3 aU="0.0" bU="50.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
         </geometry></planView>
@@ -1350,13 +1514,147 @@ def selftest() -> int:
     if urb_stops != [STOP_SIGN_TYPE, STOP_SIGN_TYPE, STOP_SIGN_TYPE]:
         fails.append(f"urban 3-arm T-junction should emit 3 STOP signs ({STOP_SIGN_TYPE}), got {urb_stops}")
 
+    # Synthetic junctions from zonegraph_to_roadnetwork.py. A fork (_fk) gets no
+    # sign. A merge (_mg) gets the yield rules but never a stop sign: the
+    # freeway ramp still yields, the urban T-junction stays free.
+    def sign_types(xml: str, name: str) -> list[str]:
+        r = ET.fromstring(f"<OpenDRIVE>{xml}<junction id=\"9\" name=\"{name}\"/></OpenDRIVE>")
+        syn = synthetic_junctions(r)
+        emit_stop_signs(r, collect_approaches(r), set(), surface_grid=RoadSurfaceGrid(r),
+                        synthetic=syn)
+        return [sg.get("type") for sg in r.findall("road/signals/signal")
+                if sg.get("type") in (STOP_SIGN_TYPE, YIELD_SIGN_TYPE)]
+
+    if synthetic_junctions(ET.fromstring(
+            '<OpenDRIVE><junction id="9" name="zg_fk0"/><junction id="10" name="zg_mg3"/>'
+            '<junction id="11" name="zg_j7"/></OpenDRIVE>')) != {"9": "fk", "10": "mg"}:
+        fails.append("synthetic_junctions must recognise _fk<N> and _mg<N> names only")
+    if sign_types(urb_xml, "zg_fk0") or sign_types(urb_xml, "zg_mg0"):
+        fails.append("fork and merge junctions must not get a stop sign")
+    if sign_types(fwy_xml, "zg_fk0"):
+        fails.append("a fork junction must not get any sign")
+    if sign_types(fwy_xml, "zg_mg0") != [YIELD_SIGN_TYPE]:
+        fails.append("the freeway ramp must still yield at a merge junction, got "
+                     f"{sign_types(fwy_xml, 'zg_mg0')}")
+
+    # A road with a lane that opens over its second half (laneSections at s = 0
+    # and 50, the second lane's width a cubic 0 -> 4 m). Its approach end has
+    # TWO lanes, 8 m of carriageway, and the surface grid must cover the opened
+    # lane at the end but not at the start.
+    c, d = 3 * 4.0 / 50.0 ** 2, -2 * 4.0 / 50.0 ** 3
+    pk_xml = f"""<OpenDRIVE>
+      <road name="pocket" length="100.0" id="1" junction="-1">
+        <link><successor elementType="junction" elementId="9"/></link>
+        <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="100.0">
+          <paramPoly3 aU="0.0" bU="100.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <lanes><laneOffset s="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          <laneSection s="0.0"><right><lane id="-1" type="driving" level="false">
+            <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane></right></laneSection>
+          <laneSection s="50.0"><right>
+            <lane id="-1" type="driving" level="false">
+              <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane>
+            <lane id="-2" type="driving" level="false">
+              <width sOffset="0.0" a="0.0" b="0.0" c="{c}" d="{d}"/></lane>
+          </right></laneSection>
+        </lanes>
+      </road>
+      <junction id="9" name="j9"/>
+    </OpenDRIVE>"""
+    rp = ET.fromstring(pk_xml)
+    aps_p = collect_approaches(rp)
+    if len(aps_p) != 1 or aps_p[0].n_lanes != 2 or abs(aps_p[0].right_width - 8.0) > 1e-6:
+        fails.append("pocket road approach should have 2 lanes and 8 m of carriageway at its end, "
+                     f"got {[(a.n_lanes, a.right_width) for a in aps_p]}")
+    grid_p = RoadSurfaceGrid(rp)
+    if grid_p.min_clearance(95.0, -4.0) >= 0.0:
+        fails.append("surface grid must cover the lane that has opened by s=95 (t=-4 m)")
+    if grid_p.min_clearance(10.0, -4.0) <= 0.0:
+        fails.append("surface grid must not cover t=-4 m at s=10, before the lane opens")
+
+    # The same lane opening over the whole road in ONE laneSection (a pocket
+    # whose taper spans its road): only the width cubic says the lane is there.
+    c1, d1 = 3 * 4.0 / 100.0 ** 2, -2 * 4.0 / 100.0 ** 3
+    grid_1 = RoadSurfaceGrid(ET.fromstring(f"""<OpenDRIVE>
+      <road name="pocket1" length="100.0" id="1" junction="-1">
+        <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="100.0">
+          <paramPoly3 aU="0.0" bU="100.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <lanes><laneOffset s="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          <laneSection s="0.0"><right>
+            <lane id="-1" type="driving" level="false">
+              <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane>
+            <lane id="-2" type="driving" level="false">
+              <width sOffset="0.0" a="0.0" b="0.0" c="{c1}" d="{d1}"/></lane>
+          </right></laneSection>
+        </lanes>
+      </road></OpenDRIVE>"""))
+    if grid_1.min_clearance(95.0, -4.0) >= 0.0:
+        fails.append("single-section pocket road: the grid must cover t=-4 m at s=95, where "
+                     "lane -2 is 3.97 m wide")
+    if grid_1.min_clearance(10.0, -4.0) <= 0.0:
+        fails.append("single-section pocket road: the grid must not cover t=-4 m at s=10")
+
+    # A viaduct 8 m up: a pole on the ground under it is clear of the viaduct's
+    # lane, a pole at the viaduct's height or without a height is not.
+    grid_v = RoadSurfaceGrid(ET.fromstring("""<OpenDRIVE>
+      <road name="viaduct" length="100.0" id="1" junction="-1">
+        <planView><geometry s="0.0" x="0.0" y="0.0" hdg="0.0" length="100.0">
+          <paramPoly3 aU="0.0" bU="100.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <elevationProfile><elevation s="0.0" a="8.0" b="0.0" c="0.0" d="0.0"/></elevationProfile>
+        <lanes><laneSection s="0.0"><right>
+            <lane id="-1" type="driving" level="false">
+              <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane>
+          </right></laneSection>
+        </lanes>
+      </road></OpenDRIVE>"""))
+    if grid_v.min_clearance(50.0, -2.0, 0.0) <= 0.0:
+        fails.append("a pole on the ground 8 m under a viaduct must be clear of the viaduct's lane")
+    if grid_v.min_clearance(50.0, -2.0, 8.0) >= 0.0 or grid_v.min_clearance(50.0, -2.0) >= 0.0:
+        fails.append("a pole at the viaduct's height, or without a height, must be inside its lane")
+
+    # A 50 km/h ramp next to a 50 km/h town road. They share neither a
+    # speed-limit pole nor a yield decision by speed alone: the ramp keeps
+    # priority over the town road as it did at 60 km/h.
+    def two_roads(junction: bool) -> ET.Element:
+        link = '<link><successor elementType="junction" elementId="9"/></link>' if junction else ""
+        xml = ""
+        for rid, rtype, x0, y0, hdg in (("1", "town", -50.0, 0.0, 0.0),
+                                        ("2", "motorway", -48.0, -15.0 if junction else -5.0,
+                                         0.30 if junction else 0.0)):
+            xml += f"""
+      <road name="r{rid}" length="50.0" id="{rid}" junction="-1">{link}
+        <type s="0.0" type="{rtype}"><speed max="50" unit="km/h"/></type>
+        <planView><geometry s="0.0" x="{x0}" y="{y0}" hdg="{hdg}" length="50.0">
+          <paramPoly3 aU="0.0" bU="50.0" cU="0.0" dU="0.0" aV="0.0" bV="0.0" cV="0.0" dV="0.0" pRange="normalized"/>
+        </geometry></planView>
+        <lanes><laneOffset s="0.0" a="2.0" b="0.0" c="0.0" d="0.0"/>
+          <laneSection s="0.0"><right><lane id="-1" type="driving" level="false">
+          <width sOffset="0.0" a="4.0" b="0.0" c="0.0" d="0.0"/></lane></right></laneSection>
+        </lanes>
+      </road>"""
+        return ET.fromstring(f'<OpenDRIVE>{xml}<junction id="9" name="j9"/></OpenDRIVE>')
+
+    rs = two_roads(False)
+    emit_speed_limits(rs, surface_grid=RoadSurfaceGrid(rs))
+    n_spd = len(rs.findall(f"road/signals/signal[@type='{SPEED_LIMIT_TYPE}']"))
+    if n_spd != 2:
+        fails.append(f"a ramp and a town road at the same speed need a sign each, got {n_spd}")
+    ry = two_roads(True)
+    emit_stop_signs(ry, collect_approaches(ry), set(), surface_grid=RoadSurfaceGrid(ry))
+    ylds = [rd.get("id") for rd in ry.findall("road")
+            if rd.find(f"signals/signal[@type='{YIELD_SIGN_TYPE}']") is not None]
+    if ylds != ["1"]:
+        fails.append(f"ramp vs town road at 50 km/h: the town road (1) must yield, got {ylds}")
+
     if fails:
         print("SELFTEST FAILED")
         for f in fails:
             print("  -", f)
         return 1
     print("selftest passed - crossroads signal, validity -1..-1, controller "
-          "bound to its junction, yield & speed-limit signs verified")
+          "bound to its junction, yield & speed-limit signs, pocket road lanes verified")
     return 0
 
 
@@ -1393,14 +1691,17 @@ def main() -> int:
 
     surface_grid = RoadSurfaceGrid(root)
     approaches = collect_approaches(root)
-    by_junction, matched = build_sides(approaches, lights)
+    synthetic = synthetic_junctions(root)
+    lit = [a for a in approaches if a.junction not in synthetic]
+    by_junction, matched = build_sides(lit, lights)
     joined, added = (0, 0) if args.no_complete_junctions else complete_sides(
-        approaches, by_junction)
+        lit, by_junction)
     n_sig, n_ref, n_ctl = emit(root, by_junction, surface_grid=surface_grid)
     n_stop, n_stop_ref, n_stop_junc, n_yield, n_yield_ref, n_yield_junc = (
         (0, 0, 0, 0, 0, 0)
         if args.no_stop_signs
-        else emit_stop_signs(root, approaches, set(by_junction), surface_grid=surface_grid)
+        else emit_stop_signs(root, approaches, set(by_junction), surface_grid=surface_grid,
+                             synthetic=synthetic)
     )
     n_spd, n_spd_ref = (
         (0, 0)
@@ -1408,13 +1709,15 @@ def main() -> int:
         else emit_speed_limits(root, surface_grid=surface_grid)
     )
 
-    # Check how many emitted <signal> poles still sit inside any driving lane.
+    # Check how many emitted <signal> poles still sit inside a driving lane at
+    # their own level (a lane on a viaduct above the pole does not count).
     in_lane = 0
     for rd in root.findall("road"):
         for sg in rd.findall("signals/signal"):
-            rx, ry, rhdg = road_point_at_s(rd, float(sg.get("s")))
+            s_sig = float(sg.get("s"))
+            rx, ry, rhdg = road_point_at_s(rd, s_sig)
             px, py = odr_lateral_point(rx, ry, rhdg, float(sg.get("t")))
-            if surface_grid.min_clearance(px, py) < 0.0:
+            if surface_grid.min_clearance(px, py, road_elevation_at_s(rd, s_sig)) < 0.0:
                 in_lane += 1
 
     out = args.output or args.xodr.rsplit(".", 1)[0] + "-signals.xodr"
@@ -1423,7 +1726,8 @@ def main() -> int:
 
     n_junc = len(root.findall("junction"))
     print(f"wrote {out}")
-    print(f"  approaches found      : {len(approaches):,}")
+    print(f"  approaches found      : {len(approaches):,} "
+          f"({len(approaches) - len(lit):,} at {len(synthetic):,} fork/merge junctions)")
     print(f"  lights matched        : {matched:,} / {len(lights):,}")
     print(f"  signals emitted       : {n_sig:,}")
     print(f"  lane references       : {n_ref:,}")

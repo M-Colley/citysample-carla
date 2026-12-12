@@ -48,6 +48,9 @@ def main() -> int:
     ap.add_argument("--settle", type=float, default=45.0,
                     help="seconds to let World Partition stream in around the "
                          "ego before measuring (default 45)")
+    ap.add_argument("--spawn-index", type=int, default=0,
+                    help="first spawn point to try (default 0); a fresh index "
+                    "measures a hero spawned in cells that are not loaded yet")
     ap.add_argument("--save", metavar="PREFIX", default=None,
                     help="also write PREFIX-rgb.png and PREFIX-seg.png from "
                          "the same viewpoint - a histogram says how much is "
@@ -69,15 +72,17 @@ def main() -> int:
         ego_bp = bl.filter("vehicle.*")[0]
         if ego_bp.has_attribute("role_name"):
             ego_bp.set_attribute("role_name", "hero")
-        for sp in spawns:
+        start = args.spawn_index % len(spawns)
+        for sp in spawns[start:] + spawns[:start]:
+            t0 = time.monotonic()
             ego = world.try_spawn_actor(ego_bp, sp)
             if ego:
                 break
         if ego is None:
             print("could not spawn an ego anywhere")
             return 1
-        print(f"ego: {ego.type_id} at "
-              f"({ego.get_location().x:.0f}, {ego.get_location().y:.0f})")
+        print(f"ego: {ego.type_id} at ({sp.location.x:.0f}, {sp.location.y:.0f}), "
+              f"spawn call {time.monotonic() - t0:.1f} s")
 
         # Spawn the segmentation camera before the settle window so UE's
         # GTMaterial post-process PSO compiles during warmup rather than

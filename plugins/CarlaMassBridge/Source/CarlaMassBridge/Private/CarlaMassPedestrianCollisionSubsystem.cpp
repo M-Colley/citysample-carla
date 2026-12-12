@@ -61,20 +61,9 @@ void UCarlaMassPedestrianCollisionSubsystem::Deinitialize()
 {
     UWorld *World = GetWorld();
     UCarlaEpisode *Episode = World ? UCarlaStatics::GetCurrentEpisode(World) : nullptr;
-    for (TPair<FMassEntityHandle, FStandInEntry> &Pair : ActiveStandIns)
+    for (const TPair<FMassEntityHandle, FStandInEntry> &Pair : ActiveStandIns)
     {
-        FStandInEntry &Entry = Pair.Value;
-        if (Entry.bOwnedDormantRegistration && Entry.DormantActorId != 0 && Episode != nullptr)
-        {
-            Episode->GetActorRegistry().Deregister(Entry.DormantActorId);
-        }
-        if (AActor *StandIn = Entry.StandInActor.Get())
-        {
-            if (IsValid(StandIn))
-            {
-                StandIn->Destroy();
-            }
-        }
+        ReleaseStandIn(Pair.Value, Episode);
     }
     ActiveStandIns.Reset();
     RecentContacts.Reset();
@@ -150,6 +139,7 @@ AActor *UCarlaMassPedestrianCollisionSubsystem::AcquireStandInForCrowdEntity(
             }
             return StandIn;
         }
+        ReleaseStandIn(*Existing, Episode);
         ActiveStandIns.Remove(CrowdEntity);
     }
 
@@ -258,18 +248,36 @@ void UCarlaMassPedestrianCollisionSubsystem::CleanupExpiredStandIns(double NowSe
         {
             continue;
         }
-        if (Entry.bOwnedDormantRegistration && Entry.DormantActorId != 0 && Episode != nullptr)
-        {
-            Episode->GetActorRegistry().Deregister(Entry.DormantActorId);
-        }
-        if (AActor *StandIn = Entry.StandInActor.Get())
-        {
-            if (IsValid(StandIn) && (Episode == nullptr || Episode->FindCarlaActor(StandIn) == nullptr))
-            {
-                StandIn->Destroy();
-            }
-        }
+        ReleaseStandIn(Entry, Episode);
         It.RemoveCurrent();
+    }
+}
+
+void UCarlaMassPedestrianCollisionSubsystem::ReleaseStandIn(const FStandInEntry &Entry,
+                                                           UCarlaEpisode *Episode)
+{
+    AActor *StandIn = Entry.StandInActor.Get();
+    if (Episode != nullptr && Entry.DormantActorId != 0)
+    {
+        FActorRegistry &Registry = Episode->GetActorRegistry();
+        if (Entry.bOwnedDormantRegistration)
+        {
+            Registry.Deregister(Entry.DormantActorId);
+        }
+        else if (const FCarlaActor *View = Registry.FindCarlaActor(Entry.DormantActorId);
+                 View != nullptr && View->IsDormant())
+        {
+            // A reused walker proxy of the bridge: it stays registered and dormant,
+            // and the next contact with this pedestrian reuses it again. Only this
+            // subsystem binds an actor to a dormant walker entry, and UnbindActor()
+            // also clears a stand-in that is already pending kill.
+            Registry.UnbindActor(Entry.DormantActorId);
+        }
+    }
+    if (StandIn != nullptr && IsValid(StandIn) &&
+        (Episode == nullptr || Episode->FindCarlaActor(StandIn) == nullptr))
+    {
+        StandIn->Destroy();
     }
 }
 
