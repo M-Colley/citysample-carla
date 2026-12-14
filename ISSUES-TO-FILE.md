@@ -1,6 +1,6 @@
 # Issues to file against carla-simulator/carla
 
-Seventeen verified, reproducible issues found while building `ue58-dev-carla` and
+Eighteen verified, reproducible issues found while building `ue58-dev-carla` and
 CARLA `1.0` (`3ea166118d2c`) on Windows 11 and hosting Epic's City Sample in
 it. Issues 1-4 are independent of the City Sample work; issue 5 shows up on any
 map that ships its own lighting; issues 6-8 on any map whose pedestrian navmesh
@@ -10,14 +10,15 @@ with `FastGeoStreaming`, custom collision channels, `Dormant` actors, or
 OpenDRIVE `<laneOffset>` crosswalks; issue 14 wherever Traffic Manager
 vehicles wait at red lights or behind other vehicles; issue 15 wherever
 walkers and vehicles together number more than `500`; issue 16 on any map
-with a traffic light that has no controller; and issue 17 on any map that
+with a traffic light that has no controller; issue 17 on any map that
 generates Mesh Distance Fields under `Medium`, `High`, `Epic`, or `Cine`
-global illumination scalability.
+global illumination scalability; and issue 18 wherever a vehicle that Traffic
+Manager does not control reaches into a neighbouring lane.
 
 Verified against `carla-simulator/carla@de3f38e64` (`ue58-dev-carla`, issues
-1-9) and `carla-simulator/carla@3ea166118d2c` (`1.0` / `ue58-dev`, issues 10-17).
+1-9) and `carla-simulator/carla@3ea166118d2c` (`1.0` / `ue58-dev`, issues 10-18).
 
-**Filing & CARLA `1.0` (`3ea166118d2c`) status.** Fourteen of the seventeen issues are filed upstream (`OPEN`); CARLA `1.0` resolved Issues 2 and 3, while Issues 4 through 17 are all patched locally in `patches/carla-1.0-citysample.patch` (initial upstream PRs `#10368`-`#10371` were closed by triage pending PR-template and test-suite updates):
+**Filing & CARLA `1.0` (`3ea166118d2c`) status.** Fourteen of the eighteen issues are filed upstream (`OPEN`), and Issue 18 went upstream as a pull request; CARLA `1.0` resolved Issues 2 and 3, while Issues 4 through 18 are all patched locally in `patches/carla-1.0-citysample.patch` (initial upstream PRs `#10368`-`#10371` were closed by triage pending PR-template and test-suite updates):
 
 | # | upstream | CARLA 1.0 status | title |
 |---|---|---|---|
@@ -34,10 +35,11 @@ Verified against `carla-simulator/carla@de3f38e64` (`ue58-dev-carla`, issues
 | 11 | [#10365](https://github.com/carla-simulator/carla/issues/10365) | **Open** (patched in `RayCastSemanticLidar.cpp`, `HSSLidar.cpp`, `Radar.cpp`, `CarlaTraceChannels.h`; initial PR [#10371](https://github.com/carla-simulator/carla/pull/10371)) | Attached ray-cast sensors do not ignore their parent actor and hardcode `ECC_GameTraceChannel2` |
 | 12 | [#10366](https://github.com/carla-simulator/carla/issues/10366) | **Open** (patched in `ALSM.cpp`; initial PR [#10369](https://github.com/carla-simulator/carla/pull/10369)) | Traffic Manager `ALSM::UpdateUnregisteredActorsData` processes `Dormant` actors, lacks exception guard, and snaps sidewalk walkers onto lanes |
 | 13 | [#10367](https://github.com/carla-simulator/carla/issues/10367) | **Open** (patched in `LibCarla/source/carla/road/Map.cpp`; initial PR [#10368](https://github.com/carla-simulator/carla/pull/10368)) | `Map::GetAllCrosswalkZones` applies `<laneOffset>` to `<object>` coordinates and rotates lateral offset `t` by `hdg` |
-| 14 | [#10482](https://github.com/carla-simulator/carla/issues/10482) | **Open** (patched in `MotionPlanStage.cpp`, `MotionPlanStage.h`, `Constants.h`, `SimulationState.{h,cpp}`; no upstream PR) | Traffic Manager K-turn starts on a stuck timer that ran through an emergency stop |
+| 14 | [#10482](https://github.com/carla-simulator/carla/issues/10482) | **Open** (patched in `MotionPlanStage.cpp`, `MotionPlanStage.h`, `Constants.h`, `SimulationState.{h,cpp}`; upstream PRs [#10493](https://github.com/carla-simulator/carla/pull/10493) for the timer and [#10494](https://github.com/carla-simulator/carla/pull/10494) for the space behind a reverse phase) | Traffic Manager K-turn starts on a stuck timer that ran through an emergency stop |
 | 15 | not filed (see [#7028](https://github.com/carla-simulator/carla/issues/7028)) | **Open** (patched in `Navigation.cpp`) | Walker navigation puts every vehicle into a 500-agent crowd, and `Navigation::RemoveAgent` reads an erased iterator |
 | 16 | not filed | **Open** (patched in `TrafficLightBase.cpp`) | `ATrafficLightBase` timing accessors assert on a traffic light without controller, so a secondary-server connection crashes the primary |
 | 17 | [#10487](https://github.com/carla-simulator/carla/issues/10487) | **Open** (patched in `DefaultScalability.ini`) | `DefaultScalability.ini` sets `r.DistanceFieldAO=0` in `[ShadowQuality@0..3]`, which UE 5.8's `BaseScalability.ini` overwrites with `r.DistanceFieldAO=1` in `[GlobalIlluminationQuality@1..Cine]` |
+| 18 | PR [#10495](https://github.com/carla-simulator/carla/pull/10495) | **Open** (patched in `ALSM.cpp`, `TrafficManagerGeometry.{h,cpp}`) | Traffic Manager places a vehicle it does not control by three points on its centreline |
 
 Background: [#9852](https://github.com/carla-simulator/carla/issues/9852).
 
@@ -794,9 +796,11 @@ handle should degrade, not delete.
 
 `MotionPlanStage::Update` (`LibCarla/source/carla/trafficmanager/MotionPlanStage.cpp:274-281` at `3ea166118d2c`) inserts, reads and erases the stuck timer `stuck_since` only outside an emergency stop. A red light, a leader inside `CRITICAL_BRAKING_MARGIN` or a blocked junction exit therefore leaves the timer running. On the first tick after the stop, a vehicle whose timer started before the stop and is older than `STUCK_TIME` (`3 s`) receives a reverse command: one reverse tick when it is aligned with its path, and a `1.5 s` reverse phase at throttle `0.5` and steer `0.8` when its heading deviates by `18°` or more. The reverse phase does not check the space behind the vehicle. In one `150 s` junction test, `4` of the `6` contacts that a Traffic Manager vehicle closed happened while it reversed at `0.7-0.9 m/s` into a stopped vehicle.
 
-### Fix in `patches/carla-1.0-citysample.patch` (no upstream PR)
+### Fix in `patches/carla-1.0-citysample.patch` (upstream PRs [#10493](https://github.com/carla-simulator/carla/pull/10493) and [#10494](https://github.com/carla-simulator/carla/pull/10494))
 
 `MotionPlanStage::Update` restarts the stuck timer on every tick with an emergency stop. A target far off the heading does not start a K-turn inside a junction or within `3 s` of a hazard stop. A reverse phase starts only with `3 m` of free space behind the rear bumper. Both phases use throttle `0.4` and change direction only below `0.2 m/s`. After a K-turn, the vehicle drives at most `3 m/s` for up to `8 s` until it is within `1 m` of its path. Of two vehicles standing nose to nose for `5 s`, the lower actor id backs off for one phase. Traffic Manager runs in the client, so the fix takes effect through the rebuilt Python wheel.
+
+Two upstream PRs carry the parts that stock CARLA needs. [#10493](https://github.com/carla-simulator/carla/pull/10493) restarts the stuck timer on every tick with an emergency stop. [#10494](https://github.com/carla-simulator/carla/pull/10494) starts or continues a reverse phase only with `3 m` free behind the rear bumper and brakes to a stop between phases. `tools/carla_tm_scenarios.py` measured both on `Small_City_LVL` against wheels built from `3ea166118d2c`, `3` runs each. `--scenario stuck-timer` reproduces this issue: with the stock wheel, Traffic Manager commanded reverse in `3/3` runs (`3` ticks, up to `0.11 m/s` backwards), and with both PRs and [#10495](https://github.com/carla-simulator/carla/pull/10495) in `0/3`. `--scenario reverse-space` starts a K-turn with a parked car `1 m` behind the rear bumper: the stock K-turn reversed into it in `2/3` runs, and with the three PRs in `0/3`. The `v1.6.0` patch gave `0/3` in both scenarios.
 
 ---
 
@@ -913,6 +917,24 @@ index c05f4ab..f677b76 100644
  ; ReflectionQuality
  ; Low and Medium use screen-space reflections plus reflection captures
 ```
+
+---
+
+## Issue 18: Traffic Manager places a vehicle it does not control by three points on its centreline (PR [#10495](https://github.com/carla-simulator/carla/pull/10495))
+
+**Title:** Traffic Manager places a vehicle it does not control by three points on its centreline, so TM vehicles drive into a vehicle that reaches into their lane
+
+### Describe the bug
+
+`ALSM::UpdateUnregisteredActorsData` (`LibCarla/source/carla/trafficmanager/ALSM.cpp:340-351` at `3ea166118d2c`) places a vehicle that Traffic Manager does not control in the collision grid of the nearest waypoints of its front, centre and rear. The three points lie on the vehicle's centreline. A vehicle whose centre stands in one lane and whose side reaches into the next lane is therefore placed in its own lane only. `TrackTraffic::GetOverlappingVehicles` does not return it to Traffic Manager vehicles in the next lane, and they drive into its side. In City Sample, Mass proxies follow Epic's lane centres, which lie up to `2.0 m` from CARLA's grouped lane centres along pocket-lane tapers (`docs/KNOWN-LIMITATIONS.md` §1.4).
+
+### Steps to reproduce
+
+`python tools/carla_tm_scenarios.py --scenario straddle` parks a `vehicle.carlacola.actors` (`2.9 m` wide) with its centre `2.12 m` from the centre of lane B, `0.12 m` past the line between lanes A and B, so that its side reaches `0.25 m` into the corridor of a `vehicle.lincoln.mkz` that Traffic Manager drives in lane B. With a wheel built from `3ea166118d2c`, the car drove into the parked vehicle in `3/3` runs on `Small_City_LVL`. The `v1.6.0` patch gave the same result.
+
+### Fix in `patches/carla-1.0-citysample.patch` (upstream PR [#10495](https://github.com/carla-simulator/carla/pull/10495))
+
+`GetOccupancyProbes` (`TrafficManagerGeometry`) returns the centre and the four corners of the bounding box, and `ALSM` places the vehicle by the nearest waypoints of these five points. In the same scenario the car stopped `1.14-1.16 m` short of the parked vehicle in `3/3` runs, with the patch and with the upstream PR. With the patch, `carla_junction_safety.py --scenario all` under `SyncTrafficLights 2` counted `0` contacts between Mass cars and CARLA cars in `4 x 150 s` on `Small_City_LVL`. Traffic Manager runs in the client, so the fix takes effect through the rebuilt Python wheel.
 
 ---
 

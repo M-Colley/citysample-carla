@@ -77,6 +77,7 @@ python tools/carla_walkers.py --walkers 30               # navmesh, spawning, ac
 python tools/carla_traffic_lights.py --watch 32 --verify-sync
 python tools/carla_mass_bridge.py --test-yielding        # Epic's traffic/crowd + two-way braking
 python tools/carla_junction_safety.py --scenario all     # Mode 2 junctions: contacts, left turns, crosswalks
+python tools/carla_tm_scenarios.py --scenario straddle   # TM K-turns and lane straddlers, in the wheel it runs with
 python tools/segmentation_census.py --settle 25          # RUN IT TWICE, see below
 python tools/carla_probe.py                              # what the server is actually serving
 python tools/carla_mass_bridge.py --test-control         # destroy() and control handover of Mass proxies
@@ -275,7 +276,7 @@ CityRoadExport/            UE plugin, -run=ExportZoneGraph
 patches/                   CARLA 1.0 patch (carla-1.0-citysample.patch) + legacy 0.10 patch
 config/                    [CarlaTagger] label rules, appended to the project's DefaultGame.ini
 docs/                      KNOWN-LIMITATIONS.md, IMPLEMENTATION-PLAN.md, showcase videos
-ISSUES-TO-FILE.md          17 CARLA issues, 14 filed upstream (#9869 corrected)
+ISSUES-TO-FILE.md          18 CARLA issues, 14 filed upstream (#9869 corrected), 3 PRs for 14 and 18
 ```
 
 Read `README.md` §8 and `docs/KNOWN-LIMITATIONS.md` for remaining caveats before
