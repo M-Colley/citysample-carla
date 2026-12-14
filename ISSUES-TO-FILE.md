@@ -1,6 +1,6 @@
 # Issues to file against carla-simulator/carla
 
-Sixteen verified, reproducible issues found while building `ue58-dev-carla` and
+Seventeen verified, reproducible issues found while building `ue58-dev-carla` and
 CARLA `1.0` (`3ea166118d2c`) on Windows 11 and hosting Epic's City Sample in
 it. Issues 1-4 are independent of the City Sample work; issue 5 shows up on any
 map that ships its own lighting; issues 6-8 on any map whose pedestrian navmesh
@@ -9,13 +9,15 @@ not designed for; issues 10-13 on CARLA `1.0` / `ue58-dev` when hosting maps
 with `FastGeoStreaming`, custom collision channels, `Dormant` actors, or
 OpenDRIVE `<laneOffset>` crosswalks; issue 14 wherever Traffic Manager
 vehicles wait at red lights or behind other vehicles; issue 15 wherever
-walkers and vehicles together number more than `500`; and issue 16 on any map
-with a traffic light that has no controller.
+walkers and vehicles together number more than `500`; issue 16 on any map
+with a traffic light that has no controller; and issue 17 on any map that
+generates Mesh Distance Fields under `Medium`, `High`, `Epic`, or `Cine`
+global illumination scalability.
 
 Verified against `carla-simulator/carla@de3f38e64` (`ue58-dev-carla`, issues
-1-9) and `carla-simulator/carla@3ea166118d2c` (`1.0` / `ue58-dev`, issues 10-16).
+1-9) and `carla-simulator/carla@3ea166118d2c` (`1.0` / `ue58-dev`, issues 10-17).
 
-**Filing & CARLA `1.0` (`3ea166118d2c`) status.** Thirteen of the sixteen issues are filed upstream (`OPEN`); CARLA `1.0` resolved Issues 2 and 3, while Issues 4 through 16 are all patched locally in `patches/carla-1.0-citysample.patch` (initial upstream PRs `#10368`-`#10371` were closed by triage pending PR-template and test-suite updates):
+**Filing & CARLA `1.0` (`3ea166118d2c`) status.** Fourteen of the seventeen issues are filed upstream (`OPEN`); CARLA `1.0` resolved Issues 2 and 3, while Issues 4 through 17 are all patched locally in `patches/carla-1.0-citysample.patch` (initial upstream PRs `#10368`-`#10371` were closed by triage pending PR-template and test-suite updates):
 
 | # | upstream | CARLA 1.0 status | title |
 |---|---|---|---|
@@ -35,6 +37,7 @@ Verified against `carla-simulator/carla@de3f38e64` (`ue58-dev-carla`, issues
 | 14 | [#10482](https://github.com/carla-simulator/carla/issues/10482) | **Open** (patched in `MotionPlanStage.cpp`, `MotionPlanStage.h`, `Constants.h`, `SimulationState.{h,cpp}`; no upstream PR) | Traffic Manager K-turn starts on a stuck timer that ran through an emergency stop |
 | 15 | not filed (see [#7028](https://github.com/carla-simulator/carla/issues/7028)) | **Open** (patched in `Navigation.cpp`) | Walker navigation puts every vehicle into a 500-agent crowd, and `Navigation::RemoveAgent` reads an erased iterator |
 | 16 | not filed | **Open** (patched in `TrafficLightBase.cpp`) | `ATrafficLightBase` timing accessors assert on a traffic light without controller, so a secondary-server connection crashes the primary |
+| 17 | [#10487](https://github.com/carla-simulator/carla/issues/10487) | **Open** (patched in `DefaultScalability.ini`) | `DefaultScalability.ini` sets `r.DistanceFieldAO=0` in `[ShadowQuality@0..3]`, which UE 5.8's `BaseScalability.ini` overwrites with `r.DistanceFieldAO=1` in `[GlobalIlluminationQuality@1..Cine]` |
 
 Background: [#9852](https://github.com/carla-simulator/carla/issues/9852).
 
@@ -826,6 +829,90 @@ A development build of this repository registered the bridge's STOP helper, an `
 ### Fix in `patches/carla-1.0-citysample.patch` (not filed)
 
 The getters return `0` and the setters do nothing when the component has no controller, as `WorldObserver` already does. `GetTimeIsFrozen()` returns `false` and `GetGroupTrafficLights()` an empty array without a group. With the fix, the same build kept running after a connection to `2002` on `Small_City_LVL`. The release registers the STOP helper as a traffic sign again.
+
+---
+
+## Issue 17: `DefaultScalability.ini` sets `r.DistanceFieldAO=0` in `[ShadowQuality@0..3]`, which UE 5.8's `BaseScalability.ini` overwrites with `r.DistanceFieldAO=1` in `[GlobalIlluminationQuality@1..Cine]` ([#10487](https://github.com/carla-simulator/carla/issues/10487))
+
+**Title:** `DefaultScalability.ini` sets `r.DistanceFieldAO=0` in `[ShadowQuality@*]`, which UE 5.8 overwrites with `1` in `[GlobalIlluminationQuality@*]`
+
+**Setup**
+  * CARLA version: `1.0` (`3ea166118d2c`) and `ue58-dev` (`a8523c65b7`)
+  * Platform: Windows 11, CARLA fork of Unreal Engine 5.8 (`-quality-level=Epic`)
+  * Python version: 3.13
+  * GPU: NVIDIA GeForce RTX 5080
+  * GPU Drivers: 610.88
+
+**Describe the bug**
+`Unreal/CarlaUnreal/Config/DefaultScalability.ini` turns off legacy Distance Field Ambient Occlusion by setting `r.DistanceFieldAO=0` in `[ShadowQuality@0]` through `[ShadowQuality@3]` (lines 84, 99, 111, and 121). In Unreal Engine 5.8, `Engine/Config/BaseScalability.ini` sets `r.DistanceFieldAO=1` in `[GlobalIlluminationQuality@1]`, `[GlobalIlluminationQuality@2]`, `[GlobalIlluminationQuality@3]`, and `[GlobalIlluminationQuality@Cine]` (lines 328, 371, 418, and 466). `Scalability::SetQualityLevels` applies `GlobalIlluminationQuality` after `ShadowQuality`, so the engine section overwrites CARLA's setting on Medium, High, Epic, and Cine tiers and leaves `r.DistanceFieldAO` at `1` (`LastSetBy: Scalability`).
+
+On any map where Mesh Distance Fields are active alongside Lumen GI and a movable `ASkyLight` (`r.GenerateMeshDistanceFields=True` and `r.DistanceFields.SupportEvenIfHardwareRayTracingSupported=1`), legacy skylight DFAO runs on top of Lumen and double-occludes indirect sky light. Low-clearance static-mesh vehicles whose voxelized `MeshSDF` reaches the road plane crush the asphalt under the chassis to `(0, 0, 0)` pitch black. Moving static-mesh traffic also leaves a `1.5-2.5 m` dark smear on the road behind each car because DFAO's temporal history filter accumulates sky occlusion on static road pixels whose surface velocity is zero. Skinned `USkeletalMeshComponent` vehicles have no `MeshSDF`, so they look normal right next to affected static-mesh cars.
+
+**Steps to reproduce**
+1. Launch CARLA `1.0` or `ue58-dev` at `-quality-level=Medium`, `High`, or `Epic`.
+2. Run `r.DistanceFieldAO ?` in the Unreal console.
+3. The console reports `r.DistanceFieldAO = "1" LastSetBy: Scalability`.
+4. Load a map with Mesh Distance Fields enabled (`r.DistanceFields.SupportEvenIfHardwareRayTracingSupported=1`), Lumen GI, a movable `ASkyLight`, and static-mesh vehicles near the ground (such as City Sample's parked or Mass traffic cars). Road pixels under low-clearance cars turn solid black, and moving static-mesh cars drag a short black trail across the road.
+
+**Expected behavior**
+`r.DistanceFieldAO` stays `0` across all scalability tiers as configured in `DefaultScalability.ini`. Lumen handles sky and indirect occlusion on High and Epic tiers, and static-mesh vehicles render clean under-body shading and road surfaces.
+
+**Logs**
+Console query at `-quality-level=Epic` before the fix:
+```text
+HELP for 'r.DistanceFieldAO':
+r.DistanceFieldAO = "1"      LastSetBy: Scalability
+```
+
+**Scripts**
+None.
+
+**Screenshots**
+Across four paired camera views on City Sample's `Small_City_LVL`, setting `r.DistanceFieldAO=0` raised mean RGB on the shaded kerb under a parked sedan from `59.9` to `89.2` (under-car to open-road luminance ratio `0.444` to `0.739`), dropped pitch-black (`< 10` mean RGB) pixels from `9.14%` to `3.95%` on parked sedans and from `1.55-3.58%` to `0.58-1.92%` on moving traffic, and removed the trailing road smears.
+
+**Additional context**
+Adding `r.DistanceFieldAO=0` to `[GlobalIlluminationQuality@0..3]` and `[GlobalIlluminationQuality@Cine]` in `DefaultScalability.ini` fixes the override across every tier (`3ea166118d2c` and `ue58-dev` `a8523c65b7`):
+
+```diff
+diff --git a/Unreal/CarlaUnreal/Config/DefaultScalability.ini b/Unreal/CarlaUnreal/Config/DefaultScalability.ini
+index c05f4ab..f677b76 100644
+--- a/Unreal/CarlaUnreal/Config/DefaultScalability.ini
++++ b/Unreal/CarlaUnreal/Config/DefaultScalability.ini
+@@ -127,12 +127,15 @@ r.DistanceFieldAO=0
+ ; re-enabled by hand. High and Epic use Lumen.
+ ; ==========================================================================
+ [GlobalIlluminationQuality@0]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=0
+ 
+ [GlobalIlluminationQuality@1]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=0
+ 
+ [GlobalIlluminationQuality@2]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=1
+ r.Lumen.TraceMeshSDFs.Allow=1
+ r.LumenScene.Radiosity.ProbeSpacing=8
+@@ -141,6 +144,7 @@ r.Lumen.TranslucencyVolume.GridPixelSize=64
+ r.LumenScene.SurfaceCache.AtlasSize=2048
+ 
+ [GlobalIlluminationQuality@3]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=1
+ r.Lumen.TraceMeshSDFs.Allow=1
+ r.LumenScene.Radiosity.ProbeSpacing=4
+@@ -148,6 +152,9 @@ r.Lumen.ScreenProbeGather.DownsampleFactor=16
+ r.Lumen.TranslucencyVolume.GridPixelSize=32
+ r.LumenScene.SurfaceCache.AtlasSize=4096
+ 
++[GlobalIlluminationQuality@Cine]
++r.DistanceFieldAO=0
++
+ ; ==========================================================================
+ ; ReflectionQuality
+ ; Low and Medium use screen-space reflections plus reflection captures
+```
 
 ---
 

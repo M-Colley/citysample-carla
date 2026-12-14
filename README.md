@@ -21,7 +21,7 @@ You can stop after Part A if you only need the road network, or continue through
 | **[Part A — Road network](#2-part-a--extract-the-road-network)** | `Small_City_LVL` and `Big_City_LVL` exported as ASAM **OpenDRIVE** (`.xodr`) with signals, signs, speed limits, and crosswalks. Runs in any CARLA (`generate_opendrive_world`). | Stock UE 5.8 + City Sample + Python 3.10+ |
 | **[Part B — Full city server](#3-part-b--run-city-sample-as-a-carla-10-server)** | CARLA 1.0 serving the City Sample levels directly — Nanite/Lumen buildings, props, Mass traffic & crowd, pedestrian navmeshes, and full sensor suite. | Also needs CARLA 1.0 + CARLA's UE 5.8 fork built from source (~385 GB disk, 64 GB RAM) |
 
-### Supported Maps (CARLA 1.0, `v1.6.0`)
+### Supported Maps (CARLA 1.0, `v1.6.1`)
 
 | Map | Footprint | Roads & Junctions | Signals & Curbside Signs | Pedestrian NavMesh |
 |---|---|---|---|---|
@@ -264,7 +264,7 @@ python %CARLA_DIR%/PythonAPI/examples/nvidia/nurec/nurec_runner.py --port 2000 -
 
 ---
 
-## 5. Measured Validation (`v1.6.0` on CARLA 1.0)
+## 5. Measured Validation (`v1.6.1` on CARLA 1.0)
 
 All figures below were measured on the live CARLA `1.0` server (`3ea166118d2c` / UE 5.8 `b76fce0e3bcb`) with default `SyncTrafficLights=1`, default `EnforceStopSigns=1`, default `TrafficSafety=1`, default `ExposeParkedVehicles=1`, default `PedestrianCollision=1`, default `FastGeoTagger=1`, default `Mirrors=1`, default native-sun lighting, and `MassBridge` enabled with every Mass entity mirrored and Epic's Mass processing queue off (`mass.UseProcessingQueue 0`, the plugin default). The junction row and the Mode 2 figures use `SyncTrafficLights 2`. Figures from earlier releases carry their version:
 
@@ -276,7 +276,7 @@ All figures below were measured on the live CARLA `1.0` server (`3ea166118d2c` /
 | **Mass Proxies, Control & Safety** | `carla_mass_bridge.py` / `carla_tick_rate.py` | `1,250` vehicles + `2,500` pedestrians mirrored at **`48.6-63.0 Hz`** (`66.2 Hz` with the `v1.5.0` caps, `60.6 Hz` with the bridge off) · `24/24` handovers drove on, `12/12` `destroy()` calls removed their proxy · Mass brakes **`36.8 -> 0.0 km/h`** (Mode 1) and **`15.7 -> 0.0 km/h`** (Mode 2) behind a parked `hero` · `1,924` citywide parked cars (`v1.4.0`) · `sensor.other.collision` named the Mass pedestrian's proxy in `14/14` contacts (`7` runs) | `8,450` vehicles + `17,500` pedestrians mirrored at **`15.8-15.9 Hz`** (`18.9 Hz` with the `v1.5.0` caps, `23.6 Hz` with the bridge off) · live TM mid-block lane changes (`-1 -> -2`) and up to **`79 km/h`** on freeways (`v1.4.0`) |
 | **Junction Right of Way (`SyncTrafficLights 2`)** | `carla_junction_safety.py --scenario all` | `4 x 150 s` at lights `62`, `170`, `109`: Mass-pedestrian contacts **`0`**, green onsets with a pedestrian in the path **`1/38`**, Mass-CARLA contacts **`0`** (`v1.5.0`: `8`, `6` closed by Traffic Manager cars), Mass-Mass contacts **`3`** (`v1.5.0`: `1`) | not measured |
 | **STOP Signs, Curbside Signs & Speed Limits** | `carla_sign_census.py` / `carla_traffic_lights.py --traffic` | `199` OpenDRIVE stop signals, each with a `traffic.stop` actor within `3 m` (`207` actors) · `197/197` speed-limit type ids carry their signal's limit · `18/18` Traffic Manager cars at a STOP sign stopped (`< 1.1 km/h`) and `17` drove on within `90 s` | `2,130` stop signals, each with an actor within `3 m` (`2,140` actors) · `24/24` yield · `1,312/1,312` speed-limit type ids |
-| **Vehicle Mirrors & Reflections** | `UCarlaVehicleMirrorSubsystem` | **`3/3` mirrors** (`center`, `left`, `right`) on `TeslaModel3`, `LincolnMKZ`, and `DodgeCharger` · mirror segmentation `Car` (`14`) (`v1.4.0`) | Same `UCarlaVehicleMirrorSubsystem` (`carla.Mirrors.Enable=1`) + `300 m` behind-camera BVH retention (`v1.4.0`) |
+| **Vehicle Mirrors & Reflections** | `UCarlaVehicleMirrorSubsystem` | **`3/3` mirrors** (`center`, `left`, `right`) on `TeslaModel3`, `LincolnMKZ`, and `DodgeCharger` · mirror segmentation `Car` (`14`) (`v1.4.0`) · `r.DistanceFieldAO=0` (`0` under-car black slabs or trailing smears, `v1.6.1`) | Same `UCarlaVehicleMirrorSubsystem` (`carla.Mirrors.Enable=1`) + `300 m` behind-camera BVH retention (`v1.4.0`) + `r.DistanceFieldAO=0` (`v1.6.1`) |
 | **Camera Segmentation** | `segmentation_census.py` | **`0.0 %` `Unlabeled`** settled across Run 1 & Run 2 · first frame after a `0.1 s` spawn `0.0 %` · `0.00 %` `R > 29` | **`0.4-0.5 %` `Unlabeled`** settled across Run 1 & Run 2 · first frame `1.7 %` after a `2.6 s` spawn (`69.8 %` with the spawn wait off) · `0.00 %` `R > 29` |
 | **LiDAR, Radar & Remote Streaming** | `verify_sensors.py` / `carla_ray_stream.py` | `7/7` sensor checks **PASS** · semantic LiDAR `273,276` pts, `284,664` ego-attached · radar `2,674` · `cast_ray` reaches the road `0.76-1.08 km` from every streaming source in `6/6` rays (`0/6` with `RayAutoStream 0`) · semantic LiDAR `1.49 %` `Unlabeled` (`v1.4.0`) | `7/7` **PASS** · semantic LiDAR `273,552` pts, `283,644` ego-attached · radar `2,948` · `6/6` rays at `1.8-3.7 km` in `0.51-1.58 s` (`0/6` with `RayAutoStream 0`) · semantic LiDAR `1.96 %` `Unlabeled` (`v1.4.0`) |
 | **Pedestrians (Measured Sidewalks)** | `carla_walkers.py` | `1` walkable island (`100 %`) · `20/20` random nav points · **`30/30` walkers moving** (median `21.0 m`) beside `1,250` mirrored vehicles | `1` walkable island (`100 %`) · `20/20` random nav points · **`30/30` walkers moving** (median `21.0 m`) beside `8,455` mirrored vehicles |
@@ -307,7 +307,7 @@ docs/
   IMPLEMENTATION-PLAN.md    Stage-by-stage architecture and design record
   citysample-carla.*        3-minute 4-sensor Big_City_LVL showcase (<10 MB MP4 & GIF)
   citysample-carla-nurec.*  CARLA 1.0 + NVIDIA NuRec 3DGUT showcase (<10 MB MP4 & GIF)
-ISSUES-TO-FILE.md           16 reproducible upstream CARLA issues (13 filed on carla-simulator/carla)
+ISSUES-TO-FILE.md           17 reproducible upstream CARLA issues (14 filed on carla-simulator/carla)
 ```
 
 ---
@@ -317,6 +317,7 @@ ISSUES-TO-FILE.md           16 reproducible upstream CARLA issues (13 filed on c
 | Symptom | Cause & Fix |
 |---|---|
 | Scene renders **blinding white** | Unpatched CARLA spawns a second directional sun (`BP_Carla_Sky`). Re-run `Integrate-CarlaIntoCitySample.ps1` and `Build-CarlaCity.ps1` (`patches/carla-1.0-citysample.patch` suppresses `BP_Carla_Sky` automatically on pre-lit levels; set `weather.sun_altitude_angle = -90.0` only on older builds). |
+| **Black slabs under cars** or dark trails behind moving traffic | UE 5.8's `BaseScalability.ini` sets `r.DistanceFieldAO=1` in `[GlobalIlluminationQuality@1..Cine]` after CARLA's `[ShadowQuality@0..3]` ([carla#10487](https://github.com/carla-simulator/carla/issues/10487)). Re-run `Integrate-CarlaIntoCitySample.ps1` and `Build-CarlaCity.ps1` (`v1.6.1` pins `r.DistanceFieldAO=0`). |
 | `world.get_map()` → **`failed to generate map`** | Missing `Saved\OpenDrive\<MapName>.xodr`. Run Part A + `Integrate-CarlaIntoCitySample.ps1`. |
 | `get_world()` **times out** right after port opens | Unreal is still compiling DDC assets or streaming initial World Partition cells. Watch `logs/run-carlacity.log` until steady ticks begin. |
 | Startup **access violation** in `PreInitPostStartupScreen` | Unpatched CARLA CDO constructors loading `/Game/` assets too early. Run `Integrate-CarlaIntoCitySample.ps1` so `patches/carla-1.0-citysample.patch` is applied, then rebuild. |

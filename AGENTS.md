@@ -234,6 +234,17 @@ are in the code comments too; this is the index.
   `CarlaMassRecycle` relocates such vehicles now. Reproduce the state with
   `carla.MassBridge.TestDropFromLaneLinks <metres>`, or run
   `tools/carla_mass_relink.py`, which also checks the relocation.
+- **UE 5.8's `[GlobalIlluminationQuality@*]` overwrites `r.DistanceFieldAO=0`
+  from `[ShadowQuality@*]`.** CARLA `1.0`'s `DefaultScalability.ini` sets
+  `r.DistanceFieldAO=0` in `[ShadowQuality@0..3]`, and UE 5.8's
+  `BaseScalability.ini` sets `r.DistanceFieldAO=1` later in
+  `[GlobalIlluminationQuality@1..Cine]` ([carla#10487](https://github.com/carla-simulator/carla/issues/10487)). With
+  `r.DistanceFields.SupportEvenIfHardwareRayTracingSupported=1`, legacy DFAO
+  crushes road pixels under low-clearance static-mesh `MeshSDF` vehicles to
+  `(0, 0, 0)` pitch black and smears `1.5-2.5 m` black trails behind moving Mass
+  traffic while leaving skinned `USkeletalMeshComponent` vehicles untouched. Keep
+  `r.DistanceFieldAO=0` in `[GlobalIlluminationQuality@0..Cine]`,
+  `DefaultEngine.ini` `[SystemSettings]`, and `CarlaMassBridgeModule.cpp`.
 
 ## Rules
 
@@ -264,7 +275,7 @@ CityRoadExport/            UE plugin, -run=ExportZoneGraph
 patches/                   CARLA 1.0 patch (carla-1.0-citysample.patch) + legacy 0.10 patch
 config/                    [CarlaTagger] label rules, appended to the project's DefaultGame.ini
 docs/                      KNOWN-LIMITATIONS.md, IMPLEMENTATION-PLAN.md, showcase videos
-ISSUES-TO-FILE.md          16 CARLA issues, 13 filed upstream (#9869 corrected)
+ISSUES-TO-FILE.md          17 CARLA issues, 14 filed upstream (#9869 corrected)
 ```
 
 Read `README.md` §8 and `docs/KNOWN-LIMITATIONS.md` for remaining caveats before

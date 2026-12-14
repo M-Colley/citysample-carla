@@ -973,6 +973,44 @@ index 528f38b..99ef5b4 100644
  ; The blueprint library advertises every JSON catalog entry, but the cook only pulls
  ; what the cooked maps reference; without these, those blueprints fail to spawn.
  +DirectoriesToAlwaysCook=(Path="/Game/Carla/Blueprints/Vehicles")
+diff --git a/Unreal/CarlaUnreal/Config/DefaultScalability.ini b/Unreal/CarlaUnreal/Config/DefaultScalability.ini
+index c05f4ab..f677b76 100644
+--- a/Unreal/CarlaUnreal/Config/DefaultScalability.ini
++++ b/Unreal/CarlaUnreal/Config/DefaultScalability.ini
+@@ -127,12 +127,15 @@ r.DistanceFieldAO=0
+ ; re-enabled by hand. High and Epic use Lumen.
+ ; ==========================================================================
+ [GlobalIlluminationQuality@0]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=0
+ 
+ [GlobalIlluminationQuality@1]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=0
+ 
+ [GlobalIlluminationQuality@2]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=1
+ r.Lumen.TraceMeshSDFs.Allow=1
+ r.LumenScene.Radiosity.ProbeSpacing=8
+@@ -141,6 +144,7 @@ r.Lumen.TranslucencyVolume.GridPixelSize=64
+ r.LumenScene.SurfaceCache.AtlasSize=2048
+ 
+ [GlobalIlluminationQuality@3]
++r.DistanceFieldAO=0
+ r.Lumen.DiffuseIndirect.Allow=1
+ r.Lumen.TraceMeshSDFs.Allow=1
+ r.LumenScene.Radiosity.ProbeSpacing=4
+@@ -148,6 +152,9 @@ r.Lumen.ScreenProbeGather.DownsampleFactor=16
+ r.Lumen.TranslucencyVolume.GridPixelSize=32
+ r.LumenScene.SurfaceCache.AtlasSize=4096
+ 
++[GlobalIlluminationQuality@Cine]
++r.DistanceFieldAO=0
++
+ ; ==========================================================================
+ ; ReflectionQuality
+ ; Low and Medium use screen-space reflections plus reflection captures
 diff --git a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorDispatcher.cpp b/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorDispatcher.cpp
 index 43fb891..98e0167 100644
 --- a/Unreal/CarlaUnreal/Plugins/Carla/Source/Carla/Actor/ActorDispatcher.cpp

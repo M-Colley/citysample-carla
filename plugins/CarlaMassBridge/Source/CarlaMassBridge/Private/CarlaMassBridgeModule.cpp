@@ -30,11 +30,29 @@ namespace
               UE_LOG(LogCarlaCitySample, Warning,
                      TEXT("CarlaMassBridge: mass.UseProcessingQueue not found; MassTraffic's reduced-rate "
                           "vehicle ticks may not match carla.MassBridge.VariableTickFix"));
-              return;
           }
-          Queue->Set(false, ECVF_SetByProjectSetting);
-          UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaMassBridge: mass.UseProcessingQueue %d"),
-                 Queue->GetBool() ? 1 : 0);
+          else
+          {
+              Queue->Set(false, ECVF_SetByProjectSetting);
+              UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaMassBridge: mass.UseProcessingQueue %d"),
+                     Queue->GetBool() ? 1 : 0);
+          }
+
+          // UE 5.8's BaseScalability.ini sets r.DistanceFieldAO=1 in
+          // [GlobalIlluminationQuality@1..Cine], overriding CARLA's
+          // r.DistanceFieldAO=0 in [ShadowQuality@0..3]. When Mesh Distance
+          // Fields remain enabled alongside HWRT for Lumen off-screen fallback,
+          // legacy DFAO double-occludes sky lighting under static-mesh vehicle
+          // instances whose coarse SDF reaches the road plane and smears a
+          // multi-frame black history trail behind moving vehicles. Setting 0
+          // at ECVF_SetByProjectSetting beats scalability while letting ini
+          // [SystemSettings], command-line, and console overrides win.
+          if (IConsoleVariable *Dfao = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DistanceFieldAO")))
+          {
+              Dfao->Set(0, ECVF_SetByProjectSetting);
+              UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaMassBridge: r.DistanceFieldAO %d"),
+                     Dfao->GetInt());
+          }
       }
   };
 }

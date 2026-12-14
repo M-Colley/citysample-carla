@@ -759,14 +759,19 @@ if (($lines -join "`n") -notmatch 'r\.CARLA\.EnableSegmentationRendering') {
 # InstancedStaticMeshes (FastGeo facades, MassTraffic, MassCrowd) from the BVH,
 # caps r.Lumen.HardwareRayTracing.MaxIterations at 128 (turning deeper reflection
 # rays black), disables SDF fallback, and leaves Hit Lighting off (so dynamic
-# vehicles/walkers lack Surface Cache cards in reflections). Update those keys
-# in place and ensure reflection Hit Lighting is present in [SystemSettings].
+# vehicles/walkers lack Surface Cache cards in reflections). Enabling runtime
+# SDFs (r.DistanceFields.SupportEvenIfHardwareRayTracingSupported=1) also wakes
+# legacy Distance Field AO because UE 5.8's BaseScalability.ini sets
+# r.DistanceFieldAO=1 in [GlobalIlluminationQuality@1..Cine], crushing road
+# pixels under low-clearance static-mesh vehicles to black and smearing a
+# temporal trail behind moving cars; pin r.DistanceFieldAO=0 alongside it.
 $reflectionUpdates = [ordered]@{
     "r.RayTracing.Culling"                                    = "1"
     "r.RayTracing.Culling.Radius"                             = "30000"
     "r.RayTracing.Geometry.InstancedStaticMeshes"             = "1"
     "r.Lumen.HardwareRayTracing.MaxIterations"                = "8192"
     "r.DistanceFields.SupportEvenIfHardwareRayTracingSupported" = "1"
+    "r.DistanceFieldAO"                                       = "0"
     "r.Lumen.HardwareRayTracing.LightingMode"                 = "2"
     "r.Lumen.HardwareRayTracing.HitLighting.ReflectionCaptures" = "1"
     "r.Lumen.HardwareRayTracing.HitLighting.Skylight"         = "1"
