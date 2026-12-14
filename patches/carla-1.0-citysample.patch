@@ -419,10 +419,18 @@ index 88ca636..10e5e51 100644
  
      std::vector<Road *> _nexts;
 diff --git a/LibCarla/source/carla/trafficmanager/ALSM.cpp b/LibCarla/source/carla/trafficmanager/ALSM.cpp
-index 25579b7..d4de499 100644
+index 25579b7..5b2021c 100644
 --- a/LibCarla/source/carla/trafficmanager/ALSM.cpp
 +++ b/LibCarla/source/carla/trafficmanager/ALSM.cpp
-@@ -302,75 +302,127 @@ void ALSM::UpdateData(const bool hybrid_physics_mode, const Actor &vehicle,
+@@ -13,6 +13,7 @@
+ #include "carla/trafficmanager/Constants.h"
+ #include "carla/trafficmanager/LocalizationUtils.h"
+ #include "carla/trafficmanager/SimpleWaypoint.h"
++#include "carla/trafficmanager/TrafficManagerGeometry.h"
+ 
+ #include "carla/trafficmanager/ALSM.h"
+ 
+@@ -302,75 +303,127 @@ void ALSM::UpdateData(const bool hybrid_physics_mode, const Actor &vehicle,
  
  
  void ALSM::UpdateUnregisteredActorsData() {
@@ -556,9 +564,9 @@ index 25579b7..d4de499 100644
 +        // Identify occupied waypoints (reject off-road / parked vehicles far from any lane).
 +        cg::Vector3D extent = vehicle_ptr->GetBoundingBox().extent;
 +        cg::Vector3D heading_vector = actor_transform.GetForwardVector();
-+        std::vector<cg::Location> corners = {actor_location + cg::Location(extent.x * heading_vector),
-+                                             actor_location,
-+                                             actor_location + cg::Location(-extent.x * heading_vector)};
++        // The centre and the box corners: a vehicle whose side reaches into the
++        // next lane is a collision candidate there too.
++        std::vector<cg::Location> corners = GetOccupancyProbes(actor_location, heading_vector, extent);
 +        for (cg::Location &vertex: corners) {
 +          SimpleWaypointPtr nearest_waypoint = local_map->GetWaypoint(vertex);
 +          if (nearest_waypoint != nullptr &&
@@ -959,6 +967,53 @@ index ef85981..b99d1b4 100644
    // Method to remove an actor from simulation state.
    void RemoveActor(ActorId actor_id);
  
+diff --git a/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.cpp b/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.cpp
+index 9d04b07..eee4acb 100644
+--- a/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.cpp
++++ b/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.cpp
+@@ -249,5 +249,23 @@ bool IsOffsetSideOccupied(
+   return false;
+ }
+ 
++std::vector<cg::Location> GetOccupancyProbes(
++    const cg::Location location,
++    const cg::Vector3D heading,
++    const cg::Vector3D extent) {
++  const float norm = std::sqrt(heading.x * heading.x + heading.y * heading.y);
++  if (norm < EPSILON) {
++    return {location};
++  }
++  const cg::Vector3D forward(heading.x / norm, heading.y / norm, 0.0f);
++  const cg::Vector3D front = forward * extent.x;
++  const cg::Vector3D side = cg::Vector3D(-forward.y, forward.x, 0.0f) * extent.y;
++  return {location + cg::Location(front + side),
++          location + cg::Location(front - side),
++          location,
++          location + cg::Location(-1.0f * front + side),
++          location + cg::Location(-1.0f * front - side)};
++}
++
+ }  // namespace traffic_manager
+ }  // namespace carla
+diff --git a/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.h b/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.h
+index 52b85f7..d14a559 100644
+--- a/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.h
++++ b/LibCarla/source/carla/trafficmanager/TrafficManagerGeometry.h
+@@ -113,5 +113,14 @@ using Buffer = std::deque<SimpleWaypointPtr>;
+     float longitudinal_window,
+     const std::vector<std::pair<cg::Location, float>> &neighbours);
+ 
++/// Points whose nearest waypoints place a vehicle that Traffic Manager does
++/// not control in the geodesic grids: its centre and the four corners of its
++/// bounding box (half sizes `extent`). A vehicle whose side reaches into the
++/// next lane then is a collision candidate in both lanes.
++[[nodiscard]] std::vector<cg::Location> GetOccupancyProbes(
++    cg::Location location,
++    cg::Vector3D heading,
++    cg::Vector3D extent);
++
+ }  // namespace traffic_manager
+ }  // namespace carla
 diff --git a/Unreal/CarlaUnreal/Config/DefaultGame.ini b/Unreal/CarlaUnreal/Config/DefaultGame.ini
 index 528f38b..99ef5b4 100644
 --- a/Unreal/CarlaUnreal/Config/DefaultGame.ini
