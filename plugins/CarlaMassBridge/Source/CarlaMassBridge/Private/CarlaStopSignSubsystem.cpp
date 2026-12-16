@@ -16,6 +16,7 @@
 #include "Carla/Traffic/StopSignComponent.h"
 #include "Carla/Traffic/TrafficLightBase.h"
 #include "Carla/Traffic/TrafficLightComponent.h"
+#include "Carla/Traffic/TrafficLightManager.h"
 #include "Carla/Traffic/TrafficLightState.h"
 #include "Carla/Traffic/TrafficSignBase.h"
 #include "Carla/Util/BoundingBox.h"
@@ -29,6 +30,7 @@
 
 #include "Components/BoxComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
+#include "Components/MeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -51,12 +53,56 @@ namespace
 
   bool IsStopSignMeshAsset(const UStaticMesh *Mesh)
   {
-    if (Mesh == nullptr)
+    static const FName CitySampleStopSignMeshName(TEXT("SM_StopSign_A"));
+    return Mesh != nullptr && Mesh->GetFName() == CitySampleStopSignMeshName;
+  }
+
+  bool HideDuplicateStopSignMesh(ATrafficSignBase &Sign, TConstArrayView<FVector> PropLocations)
+  {
+    // SpawnSignals assigns the manager as owner only when it spawns a pole.
+    if (Cast<ATrafficLightManager>(Sign.GetOwner()) == nullptr)
     {
       return false;
     }
-    const FString Name = Mesh->GetName();
-    return Name.Contains(TEXT("StopSign"), ESearchCase::IgnoreCase);
+    const UStopSignComponent *StopComp = Sign.FindComponentByClass<UStopSignComponent>();
+    if (StopComp == nullptr)
+    {
+      return false;
+    }
+
+    // Both pole placements vary by kerb position. The height check keeps
+    // signs on an overpass from masking signs on the road below.
+    constexpr double MaxPoleSeparationCm = 500.0;
+    constexpr double MaxHeightDifferenceCm = 200.0;
+    const FVector SignPos = Sign.GetActorLocation();
+    if (!PropLocations.ContainsByPredicate([&](const FVector &PropPos)
+        {
+          return FMath::Abs(SignPos.Z - PropPos.Z) <= MaxHeightDifferenceCm &&
+                 FVector::DistSquared2D(SignPos, PropPos) <= FMath::Square(MaxPoleSeparationCm);
+        }))
+    {
+      return false;
+    }
+
+    // The mesh has its own collision. The UStopSignComponent effect volumes
+    // stay enabled for Traffic Manager and the actor stays in CARLA's registry.
+    bool bChanged = false;
+    for (UMeshComponent *Mesh : TInlineComponentArray<UMeshComponent *>(&Sign))
+    {
+      if (IsValid(Mesh) &&
+          (!Mesh->bHiddenInGame || Mesh->GetCollisionEnabled() != ECollisionEnabled::NoCollision))
+      {
+        Mesh->SetHiddenInGame(true);
+        Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        bChanged = true;
+      }
+    }
+    if (bChanged)
+    {
+      UE_LOG(LogCarlaCitySample, Verbose, TEXT("CarlaStopSign: hid duplicate pole at %s (%d effect boxes)"),
+             *SignPos.ToCompactString(), StopComp->GetEffectTriggerVolume().Num());
+    }
+    return bChanged;
   }
 }
 
@@ -350,6 +396,12 @@ void UCarlaStopSignSubsystem::RefreshOpenDriveStopSigns()
             continue;
         }
 
+        if (!DiscoveredPropLocations.IsEmpty() &&
+            HideDuplicateStopSignMesh(*Sign, DiscoveredPropLocations))
+        {
+            UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaStopSign: hid one newly generated duplicate STOP pole"));
+        }
+
         int32 AddedBoxes = 0;
         const int32 GroupId = NextApproachGroupId++;
 
@@ -521,6 +573,22 @@ void UCarlaStopSignSubsystem::ScanStreamedStopSignProps()
     if (NewPropPositions.IsEmpty())
     {
         return;
+    }
+
+    // Check the new props independently of their approach binding. A prop can
+    // duplicate a generated pole even when its approach needs no extra hold.
+    int32 HiddenDuplicates = 0;
+    for (TActorIterator<ATrafficSignBase> It(World); It; ++It)
+    {
+        if (IsValid(*It) && HideDuplicateStopSignMesh(**It, NewPropPositions))
+        {
+            ++HiddenDuplicates;
+        }
+    }
+    if (HiddenDuplicates > 0)
+    {
+        UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaStopSign: hid %d duplicate OpenDRIVE STOP poles"),
+               HiddenDuplicates);
     }
 
     // Collect signalised approach stop-line locations so we do not add stop-sign

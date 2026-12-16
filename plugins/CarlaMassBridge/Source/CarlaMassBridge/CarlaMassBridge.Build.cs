@@ -55,6 +55,7 @@ public class CarlaMassBridge : ModuleRules
 
         PrivateDependencyModuleNames.AddRange(new string[]
         {
+            "Json",
             "MassActors",
             "MassMovement",
             "MassSimulation",

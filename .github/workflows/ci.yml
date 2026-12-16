@@ -35,8 +35,10 @@ jobs:
 
       - name: Run junction-metric --selftest
         run: |
-          python -m pip install --quiet numpy shapely
+          python -m pip install --quiet networkx numpy shapely
           python tools/carla_junction_safety.py --selftest
+          python tools/zonegraph_median_clearance.py --selftest
+          python tools/zonegraph_crosswalk_clearance.py --selftest
 
       - name: Byte-compile all Python tools
         run: python -m py_compile tools/*.py

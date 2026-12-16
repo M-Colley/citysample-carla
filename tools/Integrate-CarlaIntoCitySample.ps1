@@ -46,11 +46,17 @@
 .PARAMETER NavMesh
     Optional path to the matching Small_City_LVL Recast navmesh to install.
 
+.PARAMETER ZoneGraphOverrides
+    Optional Small_City_LVL lane corrections used to generate the OpenDRIVE file.
+
 .PARAMETER BigCityOpenDrive
     Optional path to the exported Big_City_LVL OpenDRIVE file to install.
 
 .PARAMETER BigCityNavMesh
     Optional path to the matching Big_City_LVL Recast navmesh to install.
+
+.PARAMETER BigCityZoneGraphOverrides
+    Optional Big_City_LVL lane corrections used to generate the OpenDRIVE file.
 
 .EXAMPLE
     powershell -File tools\Integrate-CarlaIntoCitySample.ps1
@@ -71,7 +77,9 @@ param(
     [switch] $BridgeOnly,
     [switch] $Undo,
     [switch] $RevertCarlaPatch,
-    [switch] $RemoveEngineRegistration
+    [switch] $RemoveEngineRegistration,
+    [string] $ZoneGraphOverrides,
+    [string] $BigCityZoneGraphOverrides
 )
 
 $ErrorActionPreference = "Stop"
@@ -255,6 +263,8 @@ if ($Undo) {
     # project still behave like a CARLA one.
     foreach ($f in @("Saved\OpenDrive\Small_City_LVL.xodr",
                      "Saved\OpenDrive\Big_City_LVL.xodr",
+                     "Saved\OpenDrive\Small_City_LVL.zonegraph-overrides.json",
+                     "Saved\OpenDrive\Big_City_LVL.zonegraph-overrides.json",
                      "Content\Map\Nav\Small_City_LVL.bin",
                      "Content\Map\Nav\Big_City_LVL.bin")) {
         $p = Join-Path $CitySample $f
@@ -419,6 +429,7 @@ $mapSpecs = @(
         Prefix       = "SmallCity"
         XodrParam    = $OpenDrive
         NavParam     = $NavMesh
+        OverrideParam = $ZoneGraphOverrides
         DeployedXodr = (Join-Path $CitySample "Saved\OpenDrive\Small_City_LVL.xodr")
         DeployedNav  = (Join-Path $CitySample "Content\Map\Nav\Small_City_LVL.bin")
         XodrSrc      = $null
@@ -431,6 +442,7 @@ $mapSpecs = @(
         Prefix       = "BigCity"
         XodrParam    = $BigCityOpenDrive
         NavParam     = $BigCityNavMesh
+        OverrideParam = $BigCityZoneGraphOverrides
         DeployedXodr = (Join-Path $CitySample "Saved\OpenDrive\Big_City_LVL.xodr")
         DeployedNav  = (Join-Path $CitySample "Content\Map\Nav\Big_City_LVL.bin")
         XodrSrc      = $null
@@ -455,14 +467,39 @@ foreach ($ms in $mapSpecs) {
     }
     $ms.XodrSrc = $xodrSrc
     $ms.NavSrc = $navSrc
+    $ms.OverrideSrc = $ms.OverrideParam
+    $ms.DeployedOverride = [System.IO.Path]::ChangeExtension($ms.DeployedXodr, 'zonegraph-overrides.json')
+    if (-not $ms.OverrideSrc) {
+        $candidate = Join-Path $PSScriptRoot "..\$($ms.Prefix)-zonegraph-overrides.json"
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) { $ms.OverrideSrc = $candidate }
+    }
+    if ($ms.OverrideSrc) {
+        if (-not $xodrSrc) {
+            throw "Install lane corrections for $($ms.MapName) with the OpenDRIVE file generated from those corrections."
+        }
+        $ms.OverrideSrc = (Resolve-Path -LiteralPath $ms.OverrideSrc).Path
+        $overrides = Get-Content -LiteralPath $ms.OverrideSrc -Raw | ConvertFrom-Json
+        if ($overrides.map -ne $ms.MapName -or $overrides.lanes -isnot [array]) {
+            throw "ZoneGraph overrides in $($ms.OverrideSrc) must name $($ms.MapName) and include lanes."
+        }
+        $ms.ClearOverrides = $overrides.lanes.Count -eq 0
+    }
 
     $xodrCheck = $xodrSrc
     if (-not $xodrCheck -and (Test-Path -LiteralPath $ms.DeployedXodr -PathType Leaf)) {
         $xodrCheck = $ms.DeployedXodr
     }
     if ($xodrCheck) {
+        $xodrCheck = (Resolve-Path -LiteralPath $xodrCheck).Path
+        if ($xodrSrc) { $ms.XodrSrc = $xodrCheck }
+        if ($xodrSrc -and -not $ms.OverrideSrc -and $xodrCheck -ne $ms.DeployedXodr -and
+            (Test-Path -LiteralPath $ms.DeployedOverride -PathType Leaf) -and
+            (Test-Path -LiteralPath $ms.DeployedXodr -PathType Leaf) -and
+            (Get-FileHash -LiteralPath $xodrCheck).Hash -ne (Get-FileHash -LiteralPath $ms.DeployedXodr).Hash) {
+            throw "Replacing OpenDRIVE for $($ms.MapName) requires matching lane corrections. Pass a correction file with an empty lanes array to clear them."
+        }
         $xml = New-Object System.Xml.XmlDocument
-        $xml.Load((Resolve-Path -LiteralPath $xodrCheck).Path)
+        $xml.Load($xodrCheck)
         $ids = [System.Collections.Generic.HashSet[string]]::new()
         foreach ($road in $xml.SelectNodes('/OpenDRIVE/road')) { $null = $ids.Add($road.GetAttribute('id')) }
         if ($ids.Count -eq 0) { throw "No OpenDRIVE roads in $xodrCheck." }
@@ -872,8 +909,18 @@ foreach ($ms in $mapSpecs) {
     if ($ms.XodrSrc) {
         $savedDir = Split-Path $ms.DeployedXodr -Parent
         if (-not (Test-Path $savedDir)) { New-Item -ItemType Directory -Path $savedDir -Force | Out-Null }
-        $resolvedSrc = (Resolve-Path -LiteralPath $ms.XodrSrc).Path
+        $resolvedSrc = $ms.XodrSrc
         if ($resolvedSrc -ne $ms.DeployedXodr) { Copy-Item -LiteralPath $resolvedSrc -Destination $ms.DeployedXodr -Force }
+        if ($ms.ClearOverrides) {
+            if (Test-Path -LiteralPath $ms.DeployedOverride -PathType Leaf) {
+                Remove-Item -LiteralPath $ms.DeployedOverride -Force
+            }
+        } elseif ($ms.OverrideSrc) {
+            if ($ms.OverrideSrc -ne $ms.DeployedOverride) {
+                Copy-Item -LiteralPath $ms.OverrideSrc -Destination $ms.DeployedOverride -Force
+            }
+            Ok "Saved\OpenDrive\$($ms.MapName).zonegraph-overrides.json"
+        }
         Ok "Saved\OpenDrive\$($ms.MapName).xodr  ($(Split-Path $resolvedSrc -Leaf), $($ms.SignalCount) signals)"
         if ($ms.SignalCount -eq 0) {
             Note "no traffic lights in $($ms.MapName).xodr - see README Part A Step 3 to add them"

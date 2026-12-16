@@ -11,6 +11,8 @@
 # Deliberately listed one by one rather than by extension: a new derived
 # artifact should have to be added here consciously.
 zonegraph*.json
+*zonegraph-overrides.json
+*-collision-survey.json
 roadnetwork*.json
 lights*.json
 *.xodr

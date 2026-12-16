@@ -21,7 +21,7 @@ You can stop after Part A if you only need the road network, or continue through
 | **[Part A — Road network](#2-part-a--extract-the-road-network)** | `Small_City_LVL` and `Big_City_LVL` exported as ASAM **OpenDRIVE** (`.xodr`) with signals, signs, speed limits, and crosswalks. Runs in any CARLA (`generate_opendrive_world`). | Stock UE 5.8 + City Sample + Python 3.10+ |
 | **[Part B — Full city server](#3-part-b--run-city-sample-as-a-carla-10-server)** | CARLA 1.0 serving the City Sample levels directly — Nanite/Lumen buildings, props, Mass traffic & crowd, pedestrian navmeshes, and full sensor suite. | Also needs CARLA 1.0 + CARLA's UE 5.8 fork built from source (~385 GB disk, 64 GB RAM) |
 
-### Supported Maps (CARLA 1.0, `v1.6.1`)
+### Supported Maps (CARLA 1.0, `v1.6.2`)
 
 | Map | Footprint | Roads & Junctions | Signals & Curbside Signs | Pedestrian NavMesh |
 |---|---|---|---|---|
@@ -159,6 +159,40 @@ This applies `patches/carla-1.0-citysample.patch` to `$CARLA_DIR`, copies the CA
 
 - Dry-run check without modifying files: `-CheckOnly`
 - Revert the City Sample project to its backed-up state: `-Undo` (add `-RevertCarlaPatch` to also unpatch `$CARLA_DIR`, and `-RemoveEngineRegistration` to remove the `HKCU` Unreal Engine entry)
+
+#### Apply local lane corrections
+
+Use the same lane corrections for the OpenDRIVE export and the Mass simulation. Pass `--lane-corrections SmallCity-zonegraph-overrides.json` to `zonegraph_to_roadnetwork.py` before exporting OpenDRIVE. Install the JSON with `-ZoneGraphOverrides` and the resulting OpenDRIVE file with `-OpenDrive`. The integration puts the JSON beside the map in `Saved/OpenDrive`. The runtime checks the original point coordinates before applying each correction. Use `-BigCityZoneGraphOverrides` with `-BigCityOpenDrive` for Big City.
+
+To generate a median clearance correction, survey the obstacle footprint in Unreal coordinates and save it as a WKT polygon. Run `tools/zonegraph_median_clearance.py` with the local ZoneGraph export, the polygon, the road elevation, and the required vehicle clearance. The generator uses Shapely and reports any intersecting lane that it cannot clear within the requested shift. Keep the footprint and the correction JSON with the local City Sample files.
+
+#### Repair the reported Small City paths
+
+The Small City correction uses the collision geometry in your City Sample installation. Export `SmallCity-zonegraph.json` as described in Part A. Then survey the median and ramp with the Unreal editor commandlet.
+
+```powershell
+$env:CITYSAMPLE_SURVEY_OUTPUT = Join-Path (Get-Location) 'logs\small-city-geometry'
+$editor = Join-Path $env:CARLA_UE_DIR 'Engine\Binaries\Win64\UnrealEditor-Cmd.exe'
+$project = Join-Path $env:CITYSAMPLE_DIR 'CitySample.uproject'
+$survey = (Resolve-Path tools/survey_smallcity_geometry.py).Path
+& $editor $project -run=pythonscript "-Script=$survey" -nullrhi -unattended -Multiprocess
+```
+
+The commandlet writes both surveys to `CITYSAMPLE_SURVEY_OUTPUT`. Keep the survey and generated corrections with the local City Sample files.
+
+```powershell
+python -m pip install networkx shapely
+$samples = $env:CITYSAMPLE_SURVEY_OUTPUT
+python tools/zonegraph_median_clearance.py SmallCity-zonegraph.json --survey "$samples/issue23-collision-survey.json" -o "$samples/median-zonegraph-overrides.json"
+python tools/zonegraph_crosswalk_clearance.py SmallCity-zonegraph.json "$samples/issue24-collision-survey.json" --merge "$samples/median-zonegraph-overrides.json" -o "$samples/SmallCity-zonegraph-overrides.json"
+python tools/zonegraph_to_roadnetwork.py SmallCity-zonegraph.json --lane-corrections "$samples/SmallCity-zonegraph-overrides.json" -o "$samples/SmallCity-roadnetwork.json"
+python tools/roadnetwork_to_xodr.py "$samples/SmallCity-roadnetwork.json" -o "$samples/SmallCity.xodr"
+python tools/add_signals_to_xodr.py "$samples/SmallCity.xodr" lights.json -o "$samples/SmallCity-signals.xodr"
+powershell -File tools/Integrate-CarlaIntoCitySample.ps1 -OpenDrive "$samples/SmallCity-signals.xodr" -ZoneGraphOverrides "$samples/SmallCity-zonegraph-overrides.json"
+powershell -File tools/Build-CarlaCity.ps1
+```
+
+Use the Small City `lights.json` from Part A. On startup, the server reports the number of corrected lanes. CARLA uses the corrected turn geometry from OpenDRIVE. Mass pedestrians use the corrected ramp paths from the JSON file.
 
 ### Step 5 — Build and launch the server
 

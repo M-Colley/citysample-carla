@@ -60,6 +60,177 @@ def load_json_any(path: str):
     raise ValueError(f"could not decode {path} as JSON in any known encoding")
 
 
+def corrected_lane_points(points: list[dict], offsets: dict, key: tuple) -> list[dict]:
+    updated = [dict(point) for point in points]
+    moved = set()
+    for index, (dx, dy) in offsets.items():
+        x, y, z = points[index]["pos"]
+        position = [x + dx, y + dy, z]
+        if position != points[index]["pos"]:
+            moved.add(index)
+            updated[index]["pos"] = position
+
+    # Match the runtime override. Both endpoint tangents retain their authored values.
+    affected = {
+        neighbour
+        for index in moved
+        for neighbour in (index - 1, index + 1)
+        if 0 < neighbour < len(points) - 1
+    }
+    for index in affected:
+        delta = [
+            end - start
+            for start, end in zip(updated[index - 1]["pos"], updated[index + 1]["pos"])
+        ]
+        length = math.hypot(*delta)
+        if length <= 0.01:
+            raise ValueError(
+                f"degenerate corrected tangent for lane {key!r}, point {index}"
+            )
+        updated[index]["tangent"] = [component / length for component in delta]
+    progression = 0.0
+    updated[0]["s"] = progression
+    for previous, point in itertools.pairwise(updated):
+        distance = math.dist(previous["pos"], point["pos"])
+        if distance <= 0.01:
+            raise ValueError(f"degenerate corrected segment for lane {key!r}")
+        progression += distance
+        point["s"] = progression
+    return updated
+
+
+def validate_crosswalk_waypoints(lane: dict, correction: dict, key: tuple) -> None:
+    points = lane["points"]
+    endpoints = correction["endpoints"]
+    waypoints = correction["waypoints"]
+    if (
+        len(points) != 2
+        or len(endpoints) != 2
+        or "points" in correction
+        or not waypoints
+        or not {"Pedestrian", "Crosswalk"}.issubset(lane["tags"])
+    ):
+        raise ValueError(f"invalid waypoint correction for two point crosswalk {key!r}")
+    for position in [*endpoints, *waypoints]:
+        if len(position) != 3 or not all(
+            type(value) in (int, float) and math.isfinite(value) for value in position
+        ):
+            raise ValueError(f"invalid waypoint coordinates for lane {key!r}")
+    start, end = [point["pos"] for point in points]
+    if math.dist(start, endpoints[0]) > 0.01 or math.dist(end, endpoints[1]) > 0.01:
+        raise ValueError(f"stale endpoints for lane {key!r}")
+    positions = [start, *waypoints, end]
+    if any(
+        math.dist(first, second) <= 0.01
+        for spacing in (1, 2)
+        for first, second in zip(positions, positions[spacing:])
+    ):
+        raise ValueError(f"degenerate crossing segment or tangent for lane {key!r}")
+
+
+def validate_crosswalk_nodes(lanes, crosswalks, nodes) -> None:
+    seen = set()
+    for node in nodes:
+        actor = node["actor"]
+        expected = node["expected"]
+        offset = node["offset"]
+        if (
+            len(expected) != 3
+            or len(offset) != 2
+            or not all(
+                type(value) in (int, float) and math.isfinite(value)
+                for value in [*expected, *offset]
+            )
+        ):
+            raise ValueError(f"invalid shared endpoint coordinates for {actor!r}")
+        anchored = False
+        for key, lane in lanes.items():
+            if key[0] != actor:
+                continue
+            for slot, link_type, other_slot in (
+                (0, "Incoming", -1),
+                (-1, "Outgoing", 0),
+            ):
+                if math.dist(lane["points"][slot]["pos"], expected) > 0.01:
+                    continue
+                if "Pedestrian" not in lane["tags"] or (key, slot) in seen:
+                    raise ValueError(f"invalid or repeated shared endpoint for {key!r}")
+                for link in lane.get("links", []):
+                    if link["type"] == link_type:
+                        other = lanes[(actor, link["dest"])]
+                        if (
+                            math.dist(other["points"][other_slot]["pos"], expected)
+                            > 0.01
+                        ):
+                            raise ValueError(
+                                f"linked lane endpoints differ for {key!r}"
+                            )
+                seen.add((key, slot))
+                anchored |= key in crosswalks
+        if not anchored:
+            raise ValueError(
+                f"shared endpoint has no corrected crosswalk for {actor!r}"
+            )
+
+
+def apply_lane_corrections(doc: dict, corrections: dict) -> None:
+    """Apply local ZoneGraph offsets before building the OpenDRIVE graph."""
+    level = doc.get("map", "").rsplit("/", 1)[-1].split(".", 1)[0]
+    if not level or corrections.get("map") != level:
+        raise ValueError(f"lane corrections target a different map than {level!r}")
+    lanes = {
+        (graph["actor"], lane["index"]): lane
+        for graph in doc["zone_graphs"]
+        for lane in graph["lanes"]
+    }
+    updates = {}
+    seen = set()
+    crosswalks = set()
+    for correction in corrections["lanes"]:
+        key = (correction["actor"], correction["index"])
+        if type(key[1]) is not int or key not in lanes or key in seen:
+            raise ValueError(f"missing or repeated lane {key!r}")
+        seen.add(key)
+        if "waypoints" in correction:
+            # These waypoints steer Mass pedestrians. The OpenDRIVE crosswalk
+            # object continues to represent the authored road marking.
+            validate_crosswalk_waypoints(lanes[key], correction, key)
+            crosswalks.add(key)
+            continue
+        if "endpoints" in correction or not correction["points"]:
+            raise ValueError(f"invalid point offset correction for lane {key!r}")
+        points = lanes[key]["points"]
+        offsets = {}
+        for edit in correction["points"]:
+            index = edit["index"]
+            if (
+                type(index) is not int
+                or not 0 < index < len(points) - 1
+                or index in offsets
+            ):
+                raise ValueError(
+                    f"invalid or repeated interior point {index!r} for lane {key!r}"
+                )
+            expected = edit["expected"]
+            offset = edit["offset"]
+            pos = points[index]["pos"]
+            if len(expected) != 3 or not math.isfinite(math.dist(pos, expected)):
+                raise ValueError(
+                    f"invalid expected position for lane {key!r}, point {index}"
+                )
+            if math.dist(pos, expected) > 0.01:
+                raise ValueError(f"stale position for lane {key!r}, point {index}")
+            if len(offset) != 2 or not all(math.isfinite(value) for value in offset):
+                raise ValueError(f"invalid offset for lane {key!r}, point {index}")
+            offsets[index] = offset
+        if offsets:
+            updates[key] = corrected_lane_points(points, offsets, key)
+
+    validate_crosswalk_nodes(lanes, crosswalks, corrections.get("nodes", []))
+    for key, points in updates.items():
+        lanes[key]["points"] = points
+
+
 LANE_TYPE_BY_TAG = [
     ("Crosswalk", "sidewalk"),
     ("Pedestrian", "sidewalk"),
@@ -3166,6 +3337,11 @@ def main() -> int:
         metavar="JSON",
         help="write every flare candidate that stayed a separate road, with the reason",
     )
+    ap.add_argument(
+        "--lane-corrections",
+        metavar="JSON",
+        help="apply local lane corrections before converting the ZoneGraph",
+    )
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -3175,6 +3351,11 @@ def main() -> int:
         ap.error("input JSON required (or pass --selftest)")
 
     doc = load_json_any(args.input)
+    if args.lane_corrections:
+        try:
+            apply_lane_corrections(doc, load_json_any(args.lane_corrections))
+        except (KeyError, TypeError, ValueError) as error:
+            ap.error(f"invalid lane corrections: {error}")
 
     rejects: list = []
     out = convert(
