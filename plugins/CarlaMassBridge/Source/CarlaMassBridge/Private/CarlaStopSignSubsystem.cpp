@@ -30,7 +30,7 @@
 
 #include "Components/BoxComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
-#include "Components/MeshComponent.h"
+#include "Components/PrimitiveComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
@@ -51,58 +51,34 @@ namespace
            "  1: on (default)"),
       ECVF_Default);
 
+  static TAutoConsoleVariable<int32> CVarCarlaHideDuplicateStopSigns(
+      TEXT("carla.MassBridge.HideDuplicateCarlaStopSigns"),
+      1,
+      TEXT("Hide CARLA's OpenDRIVE-spawned STOP sign meshes (BP_Stop01) while keeping "
+           "the traffic.stop actors, landmarks, and trigger boxes intact. City Sample "
+           "already places native SM_StopSign_A props at STOP approaches.\n"
+           "  0: show CARLA BP_Stop01 meshes\n"
+           "  1: hide all CARLA OpenDRIVE BP_Stop01 meshes and disable their mesh collision (default)\n"
+           "  2: hide only BP_Stop01 meshes with a streamed SM_StopSign_A prop within 5 m (2 m Z)"),
+      ECVF_Default);
+
   bool IsStopSignMeshAsset(const UStaticMesh *Mesh)
   {
     static const FName CitySampleStopSignMeshName(TEXT("SM_StopSign_A"));
     return Mesh != nullptr && Mesh->GetFName() == CitySampleStopSignMeshName;
   }
 
-  bool HideDuplicateStopSignMesh(ATrafficSignBase &Sign, TConstArrayView<FVector> PropLocations)
+  bool HasNearbyNativeStopProp(const FVector &SignPos, TConstArrayView<FVector> PropLocations)
   {
-    // SpawnSignals assigns the manager as owner only when it spawns a pole.
-    if (Cast<ATrafficLightManager>(Sign.GetOwner()) == nullptr)
-    {
-      return false;
-    }
-    const UStopSignComponent *StopComp = Sign.FindComponentByClass<UStopSignComponent>();
-    if (StopComp == nullptr)
-    {
-      return false;
-    }
-
     // Both pole placements vary by kerb position. The height check keeps
     // signs on an overpass from masking signs on the road below.
     constexpr double MaxPoleSeparationCm = 500.0;
     constexpr double MaxHeightDifferenceCm = 200.0;
-    const FVector SignPos = Sign.GetActorLocation();
-    if (!PropLocations.ContainsByPredicate([&](const FVector &PropPos)
+    return PropLocations.ContainsByPredicate([&](const FVector &PropPos)
         {
           return FMath::Abs(SignPos.Z - PropPos.Z) <= MaxHeightDifferenceCm &&
                  FVector::DistSquared2D(SignPos, PropPos) <= FMath::Square(MaxPoleSeparationCm);
-        }))
-    {
-      return false;
-    }
-
-    // The mesh has its own collision. The UStopSignComponent effect volumes
-    // stay enabled for Traffic Manager and the actor stays in CARLA's registry.
-    bool bChanged = false;
-    for (UMeshComponent *Mesh : TInlineComponentArray<UMeshComponent *>(&Sign))
-    {
-      if (IsValid(Mesh) &&
-          (!Mesh->bHiddenInGame || Mesh->GetCollisionEnabled() != ECollisionEnabled::NoCollision))
-      {
-        Mesh->SetHiddenInGame(true);
-        Mesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-        bChanged = true;
-      }
-    }
-    if (bChanged)
-    {
-      UE_LOG(LogCarlaCitySample, Verbose, TEXT("CarlaStopSign: hid duplicate pole at %s (%d effect boxes)"),
-             *SignPos.ToCompactString(), StopComp->GetEffectTriggerVolume().Num());
-    }
-    return bChanged;
+        });
   }
 }
 
@@ -159,14 +135,20 @@ void UCarlaStopSignSubsystem::Deinitialize()
     SpawnedPropStopSigns.Reset();
 
     bTopologyCached = false;
+    AppliedHideStopSignMode = -1;
     TopologyApproaches.Reset();
     StopApproaches.Reset();
     ProcessedStopSignActors.Reset();
     ProcessedStopBoxes.Reset();
     ScannedFastGeoContainers.Reset();
     ScannedStaticMeshActors.Reset();
+    AppliedStopSignHiddenState.Reset();
+    SpawnedPropStopSignKeys.Reset();
+    OriginalStopSignMeshCollision.Reset();
     DiscoveredPropLocations.Reset();
     VehicleTrackers.Reset();
+    LastDiscoveryScanTime = -10.0;
+    LastVisibilityScanTime = -10.0;
 
     Super::Deinitialize();
 }
@@ -396,12 +378,6 @@ void UCarlaStopSignSubsystem::RefreshOpenDriveStopSigns()
             continue;
         }
 
-        if (!DiscoveredPropLocations.IsEmpty() &&
-            HideDuplicateStopSignMesh(*Sign, DiscoveredPropLocations))
-        {
-            UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaStopSign: hid one newly generated duplicate STOP pole"));
-        }
-
         int32 AddedBoxes = 0;
         const int32 GroupId = NextApproachGroupId++;
 
@@ -575,22 +551,6 @@ void UCarlaStopSignSubsystem::ScanStreamedStopSignProps()
         return;
     }
 
-    // Check the new props independently of their approach binding. A prop can
-    // duplicate a generated pole even when its approach needs no extra hold.
-    int32 HiddenDuplicates = 0;
-    for (TActorIterator<ATrafficSignBase> It(World); It; ++It)
-    {
-        if (IsValid(*It) && HideDuplicateStopSignMesh(**It, NewPropPositions))
-        {
-            ++HiddenDuplicates;
-        }
-    }
-    if (HiddenDuplicates > 0)
-    {
-        UE_LOG(LogCarlaCitySample, Log, TEXT("CarlaStopSign: hid %d duplicate OpenDRIVE STOP poles"),
-               HiddenDuplicates);
-    }
-
     // Collect signalised approach stop-line locations so we do not add stop-sign
     // holds onto approaches already governed by a live traffic light.
     TArray<TPair<FVector, FVector>> SignalisedApproaches;
@@ -749,6 +709,7 @@ void UCarlaStopSignSubsystem::ScanStreamedStopSignProps()
                 Desc.UId = 0u;
                 Episode->GetActorRegistry().Register(*NewSign, Desc);
                 ProcessedStopSignActors.Add(FObjectKey(NewSign));
+                SpawnedPropStopSignKeys.Add(FObjectKey(NewSign));
                 SpawnedPropStopSigns.Add(NewSign);
             }
         }
@@ -837,8 +798,127 @@ bool UCarlaStopSignSubsystem::IsJunctionClearForVehicle(
     return true;
 }
 
+void UCarlaStopSignSubsystem::ApplyDuplicateStopSignVisibility(int32 HideMode)
+{
+    UWorld *World = GetWorld();
+    if (World == nullptr)
+    {
+        return;
+    }
+
+    const ATrafficLightBase *Sentinel = SentinelTrafficLight.Get();
+    int32 HidCount = 0;
+    int32 RestoredCount = 0;
+
+    for (TActorIterator<ATrafficSignBase> It(World); It; ++It)
+    {
+        ATrafficSignBase *Sign = *It;
+        if (!IsValid(Sign) || Sign == Sentinel)
+        {
+            continue;
+        }
+        const FObjectKey SignKey(Sign);
+        if (SpawnedPropStopSignKeys.Contains(SignKey))
+        {
+            continue;
+        }
+        const UStopSignComponent *StopComp = Sign->FindComponentByClass<UStopSignComponent>();
+        const bool bIsOpenDriveStop =
+            (StopComp != nullptr) ||
+            (Cast<ATrafficLightManager>(Sign->GetOwner()) != nullptr &&
+             Sign->GetTrafficSignState() == ETrafficSignState::StopSign);
+        if (!bIsOpenDriveStop)
+        {
+            continue;
+        }
+
+        bool bShouldHide = false;
+        if (HideMode == 1)
+        {
+            bShouldHide = true;
+        }
+        else if (HideMode == 2)
+        {
+            bShouldHide = HasNearbyNativeStopProp(Sign->GetActorLocation(), DiscoveredPropLocations);
+        }
+
+        if (const bool *PrevHidden = AppliedStopSignHiddenState.Find(SignKey))
+        {
+            if (*PrevHidden == bShouldHide)
+            {
+                continue;
+            }
+        }
+        else if (!bShouldHide)
+        {
+            AppliedStopSignHiddenState.Add(SignKey, false);
+            continue;
+        }
+
+        AppliedStopSignHiddenState.Add(SignKey, bShouldHide);
+        Sign->SetActorHiddenInGame(bShouldHide);
+
+        TArray<UPrimitiveComponent *> Primitives;
+        Sign->GetComponents(Primitives);
+        for (UPrimitiveComponent *Prim : Primitives)
+        {
+            if (!IsValid(Prim) || Prim->IsA<UBoxComponent>())
+            {
+                continue;
+            }
+            const FObjectKey PrimKey(Prim);
+            if (!OriginalStopSignMeshCollision.Contains(PrimKey))
+            {
+                OriginalStopSignMeshCollision.Add(PrimKey, Prim->GetCollisionEnabled());
+            }
+            Prim->SetHiddenInGame(bShouldHide, false);
+            const ECollisionEnabled::Type RestoreCollision =
+                OriginalStopSignMeshCollision.FindRef(PrimKey);
+            Prim->SetCollisionEnabled(
+                bShouldHide ? ECollisionEnabled::NoCollision : RestoreCollision);
+        }
+
+        if (bShouldHide)
+        {
+            ++HidCount;
+        }
+        else
+        {
+            ++RestoredCount;
+        }
+    }
+
+    AppliedHideStopSignMode = HideMode;
+    if (HidCount > 0)
+    {
+        UE_LOG(LogCarlaCitySample, Log,
+               TEXT("CarlaStopSign: hid %d OpenDRIVE STOP sign mesh(es) (mode=%d, traffic.stop actors and trigger boxes kept)"),
+               HidCount, HideMode);
+    }
+    if (RestoredCount > 0)
+    {
+        UE_LOG(LogCarlaCitySample, Log,
+               TEXT("CarlaStopSign: restored %d OpenDRIVE STOP sign mesh(es) (mode=%d)"),
+               RestoredCount, HideMode);
+    }
+}
+
 void UCarlaStopSignSubsystem::Tick(float DeltaTime)
 {
+    UWorld *World = GetWorld();
+    if (World == nullptr)
+    {
+        return;
+    }
+
+    const double Now = World->GetTimeSeconds();
+    const int32 HideMode = FMath::Clamp(CVarCarlaHideDuplicateStopSigns.GetValueOnGameThread(), 0, 2);
+    if (HideMode != AppliedHideStopSignMode || Now - LastVisibilityScanTime >= 0.5)
+    {
+        LastVisibilityScanTime = Now;
+        ApplyDuplicateStopSignVisibility(HideMode);
+    }
+
     if (CVarCarlaEnforceStopSigns.GetValueOnGameThread() == 0)
     {
         if (!VehicleTrackers.IsEmpty())
@@ -849,13 +929,6 @@ void UCarlaStopSignSubsystem::Tick(float DeltaTime)
         return;
     }
 
-    UWorld *World = GetWorld();
-    if (World == nullptr)
-    {
-        return;
-    }
-
-    const double Now = World->GetTimeSeconds();
     if (Now - LastDiscoveryScanTime >= 0.5)
     {
         LastDiscoveryScanTime = Now;

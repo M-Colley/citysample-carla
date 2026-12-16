@@ -142,12 +142,21 @@ def load_json_any(path):
 
 def extract_zonegraph_sidewalk_lanes(zg_doc: dict) -> list[dict]:
     """Extract Epic's authored Pedestrian (non-Crosswalk) lanes directly from
-    `zonegraph.json`, propagating sidewalk membership to untagged neighbours."""
+    `zonegraph.json`, propagating sidewalk membership to untagged neighbours
+    and applying ramp-mouth crosswalk corner clearance so Recast navmeshes stay
+    joined to shifted crosswalks."""
+    try:
+        from zonegraph_to_roadnetwork import repair_ramp_crosswalks
+    except ImportError:
+        repair_ramp_crosswalks = None
+
     out: list[dict] = []
     for graph in zg_doc.get("zone_graphs", []):
         lanes = graph.get("lanes", [])
         if not lanes:
             continue
+        if repair_ramp_crosswalks is not None:
+            lanes = repair_ramp_crosswalks(lanes)
         by_idx = {ln["index"]: ln for ln in lanes}
         adj: dict[int, list[int]] = defaultdict(list)
         resolved: dict[int, str] = {}
@@ -1380,6 +1389,55 @@ def selftest() -> int:
                 bad += 1
         if bad:
             fails.append(f"{bad}/{len(flines)} faces have downward normals")
+
+    # Verify extract_zonegraph_sidewalk_lanes shifts corner connectors joined to
+    # a ramp-mouth crosswalk so Recast sidewalks meet the cleared crosswalk.
+    def _zg_pt(x: float, y: float, tx: float, ty: float) -> dict:
+        return {"pos": [x, y, 65.0], "tangent": [tx, ty, 0.0], "up": [0.0, 0.0, 1.0], "s": 0.0}
+
+    zg_ramp_test = {
+        "zone_graphs": [
+            {
+                "lanes": [
+                    {
+                        "index": 0,
+                        "zone_index": 1,
+                        "width_cm": 400.0,
+                        "tags": ["Vehicle", "Freeway", "Freeway Offramp"],
+                        "points": [_zg_pt(-3000.0, 0.0, 1.0, 0.0), _zg_pt(0.0, 0.0, 1.0, 0.0)],
+                        "links": [{"dest": 1, "type": "Outgoing", "flags": []}],
+                    },
+                    {
+                        "index": 1,
+                        "zone_index": 2,
+                        "width_cm": 400.0,
+                        "tags": ["Vehicle", "Intersection", "City"],
+                        "points": [_zg_pt(0.0, 0.0, 1.0, 0.0), _zg_pt(2000.0, 0.0, 1.0, 0.0)],
+                        "links": [{"dest": 0, "type": "Incoming", "flags": []}],
+                    },
+                    {
+                        "index": 2,
+                        "zone_index": 3,
+                        "width_cm": 100.0,
+                        "tags": ["Pedestrian", "City", "Crosswalk"],
+                        "points": [_zg_pt(-100.0, -600.0, 0.0, 1.0), _zg_pt(-150.0, 600.0, 0.0, 1.0)],
+                        "links": [{"dest": 3, "type": "Outgoing", "flags": []}],
+                    },
+                    {
+                        "index": 3,
+                        "zone_index": 4,
+                        "width_cm": 100.0,
+                        "tags": ["Pedestrian", "Intersection", "City"],
+                        "points": [_zg_pt(-150.0, 600.0, 0.0, 1.0), _zg_pt(-150.0, 800.0, 0.0, 1.0)],
+                        "links": [{"dest": 2, "type": "Incoming", "flags": []}],
+                    },
+                ]
+            }
+        ]
+    }
+    sw_lns = extract_zonegraph_sidewalk_lanes(zg_ramp_test)
+    if len(sw_lns) != 1 or sw_lns[0]["points"][0]["pos"][0] < 149.9:
+        fails.append(f"ramp corner sidewalk lane did not shift with crosswalk: {sw_lns}")
 
     if fails:
         print("SELFTEST FAILED")

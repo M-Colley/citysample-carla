@@ -229,6 +229,9 @@ def apply_lane_corrections(doc: dict, corrections: dict) -> None:
     validate_crosswalk_nodes(lanes, crosswalks, corrections.get("nodes", []))
     for key, points in updates.items():
         lanes[key]["points"] = points
+        lanes[key]["_explicit_override"] = True
+    for key in crosswalks:
+        lanes[key]["_explicit_override"] = True
 
 
 LANE_TYPE_BY_TAG = [
@@ -373,6 +376,493 @@ def polyline_length(points: list[dict]) -> float:
         pa, pb = a["pos"], b["pos"]
         total += math.dist(pa, pb)
     return total
+
+
+def _clone_lane_with_points(lane: dict, points: list[dict]) -> dict:
+    out = dict(lane)
+    out["points"] = points
+    return out
+
+
+def _recompute_lane_points(pts: list[dict]) -> list[dict]:
+    """Recompute tangents and cumulative s along a lane's point list."""
+    n = len(pts)
+    if n < 2:
+        return pts
+    out: list[dict] = []
+    s = 0.0
+    for i, pt in enumerate(pts):
+        pos = list(pt["pos"])
+        if i > 0:
+            s += math.dist(out[-1]["pos"], pos)
+        if i == 0:
+            dx = pts[1]["pos"][0] - pos[0]
+            dy = pts[1]["pos"][1] - pos[1]
+            dz = pts[1]["pos"][2] - pos[2]
+        elif i == n - 1:
+            dx = pos[0] - pts[n - 2]["pos"][0]
+            dy = pos[1] - pts[n - 2]["pos"][1]
+            dz = pos[2] - pts[n - 2]["pos"][2]
+        else:
+            dx = pts[i + 1]["pos"][0] - pts[i - 1]["pos"][0]
+            dy = pts[i + 1]["pos"][1] - pts[i - 1]["pos"][1]
+            dz = pts[i + 1]["pos"][2] - pts[i - 1]["pos"][2]
+        norm = math.sqrt(dx * dx + dy * dy + dz * dz)
+        tan = [dx / norm, dy / norm, dz / norm] if norm > 1e-9 else list(pt.get("tangent", [1.0, 0.0, 0.0]))
+        entry = dict(pt)
+        entry["pos"] = pos
+        entry["tangent"] = tan
+        entry["s"] = s
+        out.append(entry)
+    return out
+
+
+def repair_ramp_crosswalks(
+    lanes: list[dict], stats: dict | None = None
+) -> list[dict]:
+    """Shift ZoneGraph pedestrian crosswalk lanes across street-level freeway
+    ramps forward into the painted crosswalk so pedestrians clear protruding
+    concrete ramp side-barriers, keeping linked corner lanes joined."""
+    by_idx = {ln["index"]: ln for ln in lanes}
+    replaced: dict[int, dict] = {}
+
+    def get_ln(idx: int) -> dict:
+        return replaced.get(idx, by_idx[idx])
+
+    ramp_tags = ("Freeway Onramp", "Freeway Offramp")
+    mouths: list[dict] = []
+
+    for ln in lanes:
+        tags = ln.get("tags", [])
+        if not any(t in tags for t in ramp_tags):
+            continue
+        pts = ln.get("points", [])
+        if len(pts) < 2:
+            continue
+        for is_end in (True, False):
+            wanted = "Outgoing" if is_end else "Incoming"
+            links_to_inter = False
+            for lk in ln.get("links", []):
+                if lk.get("type") == wanted and lk.get("dest") in by_idx:
+                    dtags = by_idx[lk["dest"]].get("tags", [])
+                    if "Vehicle" in dtags and "Intersection" in dtags:
+                        links_to_inter = True
+                        break
+            if not links_to_inter:
+                continue
+            pt_i = len(pts) - 1 if is_end else 0
+            pos = pts[pt_i]["pos"]
+            tx, ty = _unit_planar_tangent(pts, pt_i)
+            if not is_end:
+                tx, ty = -tx, -ty
+            if abs(tx) < 1e-9 and abs(ty) < 1e-9:
+                continue
+            merged = False
+            for m in mouths:
+                if (
+                    m["zone"] == ln.get("zone_index")
+                    and (m["dx"] * tx + m["dy"] * ty) > 0.85
+                    and math.hypot(pos[0] - m["ax"], pos[1] - m["ay"]) < 1500.0
+                    and abs(pos[2] - m["az"]) < 250.0
+                ):
+                    rx, ry = pos[0] - m["ax"], pos[1] - m["ay"]
+                    along = rx * m["dx"] + ry * m["dy"]
+                    lat = rx * (-m["dy"]) + ry * m["dx"]
+                    m["max_along"] = max(m["max_along"], along)
+                    m["lat_min"] = min(m["lat_min"], lat)
+                    m["lat_max"] = max(m["lat_max"], lat)
+                    merged = True
+                    break
+            if not merged:
+                mouths.append(
+                    {
+                        "ax": float(pos[0]),
+                        "ay": float(pos[1]),
+                        "az": float(pos[2]),
+                        "dx": tx,
+                        "dy": ty,
+                        "lat_min": 0.0,
+                        "lat_max": 0.0,
+                        "max_along": 0.0,
+                        "zone": ln.get("zone_index"),
+                    }
+                )
+
+    if not mouths:
+        return lanes
+
+    for m in mouths:
+        m["ax"] += m["dx"] * m["max_along"]
+        m["ay"] += m["dy"] * m["max_along"]
+        m["max_along"] = 0.0
+
+    ramp_side_cm = 150.0
+    inter_side_cm = 250.0
+    shifted_cws: set[int] = set()
+    adjusted_corners: set[int] = set()
+
+    def shift_corner(nb_idx: int, is_start: bool, new_pos: list[float]) -> None:
+        if nb_idx not in by_idx:
+            return
+        nb = get_ln(nb_idx)
+        npts = nb.get("points", [])
+        if len(npts) < 2:
+            return
+        target_i = 0 if is_start else len(npts) - 1
+        old_pos = npts[target_i]["pos"]
+        dx = new_pos[0] - old_pos[0]
+        dy = new_pos[1] - old_pos[1]
+        dz = new_pos[2] - old_pos[2]
+        if dx * dx + dy * dy + dz * dz < 1.0:
+            return
+        progs = [0.0]
+        for i in range(1, len(npts)):
+            progs.append(progs[-1] + math.dist(npts[i - 1]["pos"], npts[i]["pos"]))
+        total = max(1.0, progs[-1])
+        updated = []
+        for i, pt in enumerate(npts):
+            frac = progs[i] / total
+            w = (1.0 - frac) if is_start else frac
+            p = pt["pos"]
+            e = dict(pt)
+            e["pos"] = [p[0] + dx * w, p[1] + dy * w, p[2] + dz * w]
+            updated.append(e)
+        updated[target_i]["pos"] = list(new_pos)
+        replaced[nb_idx] = _clone_lane_with_points(nb, _recompute_lane_points(updated))
+        adjusted_corners.add(nb_idx)
+
+    for m in mouths:
+        ax, ay, az = m["ax"], m["ay"], m["az"]
+        odx, ody = m["dx"], m["dy"]
+        rx, ry = -ody, odx
+        for ln in lanes:
+            lid = ln["index"]
+            if lid in shifted_cws or ln.get("_explicit_override"):
+                continue
+            tags = ln.get("tags", [])
+            if "Pedestrian" not in tags or "Crosswalk" not in tags:
+                continue
+            pts = ln.get("points", [])
+            if len(pts) < 2:
+                continue
+            p0, p1 = pts[0]["pos"], pts[-1]["pos"]
+            mid = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5, (p0[2] + p1[2]) * 0.5]
+            if abs(mid[2] - az) > 250.0:
+                continue
+            cdx, cdy = p1[0] - p0[0], p1[1] - p0[1]
+            cl = math.hypot(cdx, cdy)
+            if cl < 1e-6 or abs((cdx * odx + cdy * ody) / cl) > 0.5:
+                continue
+            mid_along = (mid[0] - ax) * odx + (mid[1] - ay) * ody
+            lat0 = (p0[0] - ax) * rx + (p0[1] - ay) * ry
+            lat1 = (p1[0] - ax) * rx + (p1[1] - ay) * ry
+            if (
+                mid_along < -400.0
+                or mid_along > 600.0
+                or max(lat0, lat1) < m["lat_min"] - 400.0
+                or min(lat0, lat1) > m["lat_max"] + 400.0
+            ):
+                continue
+
+            partner_idx: int | None = None
+            for lk in ln.get("links", []):
+                if (
+                    lk.get("type") == "Adjacent"
+                    and "OppositeDirection" in lk.get("flags", [])
+                    and lk.get("dest") in by_idx
+                ):
+                    ptn = by_idx[lk["dest"]]
+                    if "Crosswalk" in ptn.get("tags", []) and len(ptn.get("points", [])) >= 2:
+                        partner_idx = lk["dest"]
+                        break
+
+            def mean_along(idx: int) -> float:
+                lpts = get_ln(idx)["points"]
+                a, b = lpts[0]["pos"], lpts[-1]["pos"]
+                return ((a[0] + b[0]) * 0.5 - ax) * odx + ((a[1] + b[1]) * 0.5 - ay) * ody
+
+            if partner_idx is not None and partner_idx not in shifted_cws:
+                if mean_along(lid) <= mean_along(partner_idx):
+                    targets = [(lid, ramp_side_cm), (partner_idx, inter_side_cm)]
+                else:
+                    targets = [(partner_idx, ramp_side_cm), (lid, inter_side_cm)]
+            else:
+                targets = [(lid, ramp_side_cm)]
+
+            for cw_idx, target_along in targets:
+                cw = get_ln(cw_idx)
+                moved = False
+                new_pts = []
+                for pt in cw["points"]:
+                    p = list(pt["pos"])
+                    along = (p[0] - ax) * odx + (p[1] - ay) * ody
+                    if along < target_along:
+                        delta = target_along - along
+                        p[0] += odx * delta
+                        p[1] += ody * delta
+                        moved = True
+                    e = dict(pt)
+                    e["pos"] = p
+                    new_pts.append(e)
+                if not moved:
+                    continue
+                new_pts = _recompute_lane_points(new_pts)
+                replaced[cw_idx] = _clone_lane_with_points(cw, new_pts)
+                shifted_cws.add(cw_idx)
+                new_start = new_pts[0]["pos"]
+                new_end = new_pts[-1]["pos"]
+                for lk in cw.get("links", []):
+                    if lk.get("type") == "Incoming":
+                        shift_corner(lk["dest"], False, new_start)
+                    elif lk.get("type") == "Outgoing":
+                        shift_corner(lk["dest"], True, new_end)
+
+    if stats is not None and shifted_cws:
+        stats["ramp_crosswalks_shifted"] += len(shifted_cws)
+        stats["ramp_corner_lanes_adjusted"] += len(adjusted_corners)
+
+    if not replaced:
+        return lanes
+    return [replaced.get(ln["index"], ln) for ln in lanes]
+
+
+def repair_median_turns(
+    lanes: list[dict], stats: dict | None = None
+) -> list[dict]:
+    """Reshape ZoneGraph vehicle intersection turns flanking divided-road raised
+    medians so OpenDRIVE junction lanes stay straight past the +4.5 m median
+    nose before curving toward the median side."""
+    by_zone: dict[int, list[dict]] = defaultdict(list)
+    for ln in lanes:
+        tags = ln.get("tags", [])
+        if (
+            "Vehicle" in tags
+            and "Intersection" not in tags
+            and "Pedestrian" not in tags
+            and len(ln.get("points", [])) >= 2
+        ):
+            by_zone[ln.get("zone_index", -1)].append(ln)
+
+    inner_leaving: dict[int, tuple[float, float]] = {}
+    inner_entering: dict[int, tuple[float, float]] = {}
+
+    for zidx, zlns in by_zone.items():
+        if zidx < 0 or len(zlns) < 2:
+            continue
+        dirs: list[tuple[dict, tuple[float, float]]] = []
+        for ln in zlns:
+            p0, p1 = ln["points"][0]["pos"], ln["points"][-1]["pos"]
+            dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+            norm = math.hypot(dx, dy)
+            if norm > 1e-3:
+                dirs.append((ln, (dx / norm, dy / norm)))
+        if len(dirs) < 2:
+            continue
+        d0 = dirs[0][1]
+        grp_a = [ln for ln, d in dirs if d[0] * d0[0] + d[1] * d0[1] > 0.5]
+        grp_b = [ln for ln, d in dirs if d[0] * d0[0] + d[1] * d0[1] < -0.5]
+        if not grp_a or not grp_b:
+            continue
+        for out_lns, in_lns in ((grp_a, grp_b), (grp_b, grp_a)):
+            best: tuple[float, dict, dict] | None = None
+            for a in out_lns:
+                pa = a["points"][0]["pos"]
+                for b in in_lns:
+                    pb = b["points"][-1]["pos"]
+                    d = math.hypot(pa[0] - pb[0], pa[1] - pb[1])
+                    if best is None or d < best[0]:
+                        best = (d, a, b)
+            if best is None or best[0] < 450.0:
+                continue
+            _, a_ln, b_ln = best
+            pa, pb = a_ln["points"][0]["pos"], b_ln["points"][-1]["pos"]
+            mid = ((pa[0] + pb[0]) * 0.5, (pa[1] + pb[1]) * 0.5)
+            inner_entering[a_ln["index"]] = mid
+            inner_leaving[b_ln["index"]] = mid
+
+    if not inner_leaving and not inner_entering:
+        return lanes
+
+    lead_cm = 520.0
+    replaced: dict[int, dict] = {}
+
+    for ln in lanes:
+        if ln.get("_explicit_override"):
+            continue
+        tags = ln.get("tags", [])
+        if "Vehicle" not in tags or "Intersection" not in tags:
+            continue
+        pts = ln.get("points", [])
+        if len(pts) < 2:
+            continue
+        in_id = next((lk["dest"] for lk in ln.get("links", []) if lk.get("type") == "Incoming"), None)
+        out_id = next((lk["dest"] for lk in ln.get("links", []) if lk.get("type") == "Outgoing"), None)
+        if in_id is None or out_id is None:
+            continue
+
+        p0 = pts[0]["pos"]
+        p1 = pts[-1]["pos"]
+        orig_t0 = list(pts[0].get("tangent", [1.0, 0.0, 0.0]))
+        orig_t1 = list(pts[-1].get("tangent", [1.0, 0.0, 0.0]))
+        u0 = _unit_planar_tangent(pts, 0)
+        u1 = _unit_planar_tangent(pts, len(pts) - 1)
+        if u0[0] * u1[0] + u0[1] * u1[1] > 0.70:
+            continue
+
+        need_start = False
+        if in_id in inner_leaving:
+            mx, my = inner_leaving[in_id]
+            px, py = -u0[1], u0[0]
+            if ((mx - p0[0]) * px + (my - p0[1]) * py) * ((p1[0] - p0[0]) * px + (p1[1] - p0[1]) * py) > 0.0:
+                need_start = True
+
+        need_end = False
+        if out_id in inner_entering:
+            mx, my = inner_entering[out_id]
+            px, py = -u1[1], u1[0]
+            if ((mx - p1[0]) * px + (my - p1[1]) * py) * ((p0[0] - p1[0]) * px + (p0[1] - p1[1]) * py) > 0.0:
+                need_end = True
+
+        if not need_start and not need_end:
+            continue
+
+        chord = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        ls = lead_cm if need_start else 0.0
+        le = lead_cm if need_end else 0.0
+        det = u0[0] * (-u1[1]) - u0[1] * (-u1[0])
+        if abs(det) > 0.15:
+            rx, ry = p1[0] - p0[0], p1[1] - p0[1]
+            a_ray = (rx * (-u1[1]) - ry * (-u1[0])) / det
+            b_ray = (u0[0] * ry - u0[1] * rx) / det
+            if a_ray > 0.0 and b_ray > 0.0:
+                ls = min(ls, max(0.0, a_ray * 0.58))
+                le = min(le, max(0.0, b_ray * 0.58))
+        else:
+            ls = min(ls, chord * 0.30)
+            le = min(le, chord * 0.30)
+
+        if ls < 50.0 and le < 50.0:
+            continue
+
+        a_pt = [p0[0] + u0[0] * ls, p0[1] + u0[1] * ls, p0[2]]
+        b_pt = [p1[0] - u1[0] * le, p1[1] - u1[1] * le, p1[2]]
+        ab_dist = math.hypot(b_pt[0] - a_pt[0], b_pt[1] - a_pt[1])
+        if ab_dist < 100.0:
+            continue
+
+        h0 = ab_dist * 0.45
+        h1 = ab_dist * 0.45
+        if abs(det) > 0.15:
+            rx, ry = b_pt[0] - a_pt[0], b_pt[1] - a_pt[1]
+            aa = (rx * (-u1[1]) - ry * (-u1[0])) / det
+            bb = (u0[0] * ry - u0[1] * rx) / det
+            if aa > 50.0 and bb > 50.0:
+                h0 = min(aa * 0.65, ab_dist * 0.55)
+                h1 = min(bb * 0.65, ab_dist * 0.55)
+
+        c0 = [a_pt[0] + u0[0] * h0, a_pt[1] + u0[1] * h0, (2.0 * a_pt[2] + b_pt[2]) / 3.0]
+        c1 = [b_pt[0] - u1[0] * h1, b_pt[1] - u1[1] * h1, (a_pt[2] + 2.0 * b_pt[2]) / 3.0]
+
+        dense: list[tuple[list[float], list[float]]] = []
+        if ls > 1.0:
+            for k in range(10):
+                f = k / 10.0
+                dense.append(([p0[0] + u0[0] * ls * f, p0[1] + u0[1] * ls * f, p0[2]], [u0[0], u0[1], 0.0]))
+        for k in range(41):
+            u = k / 40.0
+            mu = 1.0 - u
+            pt = [
+                mu**3 * a_pt[c] + 3 * mu**2 * u * c0[c] + 3 * mu * u**2 * c1[c] + u**3 * b_pt[c]
+                for c in range(3)
+            ]
+            dtan = [
+                3 * mu**2 * (c0[c] - a_pt[c]) + 6 * mu * u * (c1[c] - c0[c]) + 3 * u**2 * (b_pt[c] - c1[c])
+                for c in range(3)
+            ]
+            tl = math.hypot(dtan[0], dtan[1])
+            tan = [dtan[0] / tl, dtan[1] / tl, 0.0] if tl > 1e-9 else ([u0[0], u0[1], 0.0] if k == 0 else [u1[0], u1[1], 0.0])
+            dense.append((pt, tan))
+        if le > 1.0:
+            for k in range(1, 11):
+                f = k / 10.0
+                dense.append(([b_pt[0] + u1[0] * le * f, b_pt[1] + u1[1] * le * f, p1[2]], [u1[0], u1[1], 0.0]))
+
+        ds = [0.0]
+        for i in range(1, len(dense)):
+            ds.append(ds[-1] + math.hypot(dense[i][0][0] - dense[i - 1][0][0], dense[i][0][1] - dense[i - 1][0][1]))
+        total = ds[-1]
+        if total < 100.0:
+            continue
+
+        target_n = max(len(pts), 6)
+        stations = [0.0]
+        if ls > 1.0 and le > 1.0 and target_n >= 4:
+            stations.append(ls)
+            mid_n = target_n - 4
+            for j in range(1, mid_n + 1):
+                stations.append(ls + (total - ls - le) * j / (mid_n + 1))
+            stations.append(total - le)
+        elif ls > 1.0 and target_n >= 3:
+            stations.append(ls)
+            mid_n = target_n - 3
+            for j in range(1, mid_n + 1):
+                stations.append(ls + (total - ls) * j / (mid_n + 1))
+        elif le > 1.0 and target_n >= 3:
+            mid_n = target_n - 3
+            for j in range(1, mid_n + 1):
+                stations.append((total - le) * j / (mid_n + 1))
+            stations.append(total - le)
+        else:
+            for j in range(1, target_n - 1):
+                stations.append(total * j / (target_n - 1))
+        stations.append(total)
+
+        up0 = list(pts[0].get("up", [0.0, 0.0, 1.0]))
+        up1 = list(pts[-1].get("up", [0.0, 0.0, 1.0]))
+        new_pts: list[dict] = []
+        for st in stations:
+            lo = 0
+            for i in range(len(ds) - 1):
+                lo = i
+                if ds[i + 1] >= st - 1e-4:
+                    break
+            hi = min(lo + 1, len(ds) - 1)
+            seg = ds[hi] - ds[lo]
+            alpha = max(0.0, min(1.0, (st - ds[lo]) / seg)) if seg > 1e-6 else 0.0
+            frac = max(0.0, min(1.0, st / total))
+            pos = [dense[lo][0][c] + alpha * (dense[hi][0][c] - dense[lo][0][c]) for c in range(3)]
+            pos[2] = p0[2] + (p1[2] - p0[2]) * frac
+            tan = [dense[lo][1][c] + alpha * (dense[hi][1][c] - dense[lo][1][c]) for c in range(3)]
+            tl = math.hypot(tan[0], tan[1])
+            if tl > 1e-9:
+                tan = [tan[0] / tl, tan[1] / tl, 0.0]
+            up = [up0[c] + (up1[c] - up0[c]) * frac for c in range(3)]
+            ul = math.sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2])
+            if ul > 1e-9:
+                up = [up[0] / ul, up[1] / ul, up[2] / ul]
+            new_pts.append({"pos": pos, "tangent": tan, "up": up, "s": st})
+
+        new_pts[0]["pos"] = list(p0)
+        new_pts[0]["tangent"] = orig_t0
+        new_pts[0]["up"] = up0
+        new_pts[-1]["pos"] = list(p1)
+        new_pts[-1]["tangent"] = orig_t1
+        new_pts[-1]["up"] = up1
+        # Recompute cumulative 3D s
+        run_s = 0.0
+        new_pts[0]["s"] = 0.0
+        for i in range(1, len(new_pts)):
+            run_s += math.dist(new_pts[i - 1]["pos"], new_pts[i]["pos"])
+            new_pts[i]["s"] = run_s
+
+        replaced[ln["index"]] = _clone_lane_with_points(ln, new_pts)
+
+    if stats is not None and replaced:
+        stats["median_turns_reshaped"] += len(replaced)
+
+    if not replaced:
+        return lanes
+    return [replaced.get(ln["index"], ln) for ln in lanes]
 
 
 def extract_crosswalks(lanes: list) -> list:
@@ -1598,6 +2088,8 @@ def _convert_graph(
     branches: bool,
     pocket_rejects: list | None,
     strict: set[int],
+    fix_ramp_crosswalks: bool = True,
+    fix_median_turns: bool = True,
 ) -> dict | None:
     """Convert one ZoneGraph. `strict` holds lanes that must keep the pre-branch
     grouping rules; the result lists `retry_lanes` that the caller must add."""
@@ -1610,6 +2102,10 @@ def _convert_graph(
     lanes = sorted(graph.get("lanes", []), key=lambda ln: ln["index"])
     if not lanes:
         return None
+    if fix_ramp_crosswalks:
+        lanes = repair_ramp_crosswalks(lanes, stats)
+    if fix_median_turns:
+        lanes = repair_median_turns(lanes, stats)
     prefix = graph.get("actor", "zg")
     crosswalks.extend(extract_crosswalks(lanes))
 
@@ -1944,6 +2440,8 @@ def convert(
     pocket_rejects: list | None = None,
     branches: bool | None = None,
     branch_attempts: int = 5,
+    fix_ramp_crosswalks: bool = True,
+    fix_median_turns: bool = True,
 ) -> dict:
     """Convert ZoneGraph lanes into OpenDRIVE-ready roads, junctions, and crosswalks.
 
@@ -1985,6 +2483,8 @@ def convert(
                 branches=use,
                 pocket_rejects=rej,
                 strict=strict,
+                fix_ramp_crosswalks=fix_ramp_crosswalks,
+                fix_median_turns=fix_median_turns,
             )
             if res is None:
                 break
@@ -3001,6 +3501,171 @@ def _fix_selftests() -> list[str]:
     return fails
 
 
+def _geometry_repair_selftests() -> list[str]:
+    """Verify ramp-mouth crosswalk shifting (Issue #24) and divided-road
+    left-turn median-nose reshaping (Issue #23)."""
+    fails: list[str] = []
+
+    def pt(x: float, y: float, tx: float, ty: float, z: float = 65.0) -> dict:
+        return {"pos": [x, y, z], "tangent": [tx, ty, 0.0], "up": [0.0, 0.0, 1.0], "s": 0.0}
+
+    # 1. Ramp-mouth crosswalk behind the concrete barrier (x = -150..-50 cm while ramp ends at x = 0).
+    ramp_lanes = [
+        {
+            "index": 0,
+            "zone_index": 10,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "Freeway", "Freeway Onramp"],
+            "points": [pt(-4000.0, 0.0, 1.0, 0.0, 350.0), pt(0.0, 0.0, 1.0, 0.0, 65.0)],
+            "links": [{"dest": 1, "type": "Outgoing", "flags": []}],
+        },
+        {
+            "index": 1,
+            "zone_index": 11,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "Intersection", "City"],
+            "points": [pt(0.0, 0.0, 1.0, 0.0), pt(2500.0, 0.0, 1.0, 0.0)],
+            "links": [{"dest": 0, "type": "Incoming", "flags": []}],
+        },
+        # Ramp-side crosswalk lane (y: -700 -> +700, angled behind x = 0 to x = -150)
+        {
+            "index": 2,
+            "zone_index": 12,
+            "width_cm": 100.0,
+            "tags": ["Pedestrian", "City", "Crosswalk"],
+            "points": [pt(50.0, -700.0, 0.0, 1.0), pt(-150.0, 700.0, 0.0, 1.0)],
+            "links": [
+                {"dest": 3, "type": "Adjacent", "flags": ["Left", "OppositeDirection"]},
+                {"dest": 4, "type": "Outgoing", "flags": []},
+            ],
+        },
+        # Intersection-side partner crosswalk lane
+        {
+            "index": 3,
+            "zone_index": 12,
+            "width_cm": 100.0,
+            "tags": ["Pedestrian", "City", "Crosswalk"],
+            "points": [pt(-50.0, 700.0, 0.0, -1.0), pt(150.0, -700.0, 0.0, -1.0)],
+            "links": [
+                {"dest": 2, "type": "Adjacent", "flags": ["Left", "OppositeDirection"]},
+                {"dest": 5, "type": "Incoming", "flags": []},
+            ],
+        },
+        # Corner lane leaving cw 2 -> sidewalk
+        {
+            "index": 4,
+            "zone_index": 13,
+            "width_cm": 100.0,
+            "tags": ["Pedestrian", "Intersection", "City"],
+            "points": [pt(-150.0, 700.0, 0.0, 1.0), pt(-160.0, 860.0, 0.0, 1.0)],
+            "links": [{"dest": 2, "type": "Incoming", "flags": []}],
+        },
+        # Corner lane entering cw 3 from sidewalk
+        {
+            "index": 5,
+            "zone_index": 13,
+            "width_cm": 100.0,
+            "tags": ["Pedestrian", "Intersection", "City"],
+            "points": [pt(-60.0, 860.0, 0.0, -1.0), pt(-50.0, 700.0, 0.0, -1.0)],
+            "links": [{"dest": 3, "type": "Outgoing", "flags": []}],
+        },
+    ]
+    cw_stats: dict[str, int] = defaultdict(int)
+    fixed_cw = repair_ramp_crosswalks(ramp_lanes, cw_stats)
+    by_id = {ln["index"]: ln for ln in fixed_cw}
+    if cw_stats["ramp_crosswalks_shifted"] != 2:
+        fails.append(f"ramp crosswalks expected 2 shifted, got {cw_stats['ramp_crosswalks_shifted']}")
+    cw2_min_x = min(p["pos"][0] for p in by_id[2]["points"])
+    cw3_min_x = min(p["pos"][0] for p in by_id[3]["points"])
+    if cw2_min_x < 149.9 or cw3_min_x < 249.9:
+        fails.append(f"ramp crosswalks not cleared: cw2 min_x={cw2_min_x:.1f}, cw3 min_x={cw3_min_x:.1f}")
+    seam_out = math.dist(by_id[2]["points"][-1]["pos"], by_id[4]["points"][0]["pos"])
+    seam_in = math.dist(by_id[3]["points"][0]["pos"], by_id[5]["points"][-1]["pos"])
+    if seam_out > 1e-3 or seam_in > 1e-3:
+        fails.append(f"ramp corner seam broken: out={seam_out:.3f} cm, in={seam_in:.3f} cm")
+
+    # 2. Divided road (median at y = 0, lanes at y = +300 heading +X and y = -300 heading -X)
+    #    with a left turn leaving y = +300 -> heading -Y (x = +1200, y = -1500) across the median nose.
+    med_lanes = [
+        {
+            "index": 10,
+            "zone_index": 20,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "City"],
+            "points": [pt(-3000.0, 300.0, 1.0, 0.0), pt(0.0, 300.0, 1.0, 0.0)],
+            "links": [{"dest": 12, "type": "Outgoing", "flags": []}],
+        },
+        {
+            "index": 11,
+            "zone_index": 20,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "City"],
+            "points": [pt(0.0, -300.0, -1.0, 0.0), pt(-3000.0, -300.0, -1.0, 0.0)],
+            "links": [],
+        },
+        # Left turn curving toward median side (y = 0) immediately at x = 0
+        {
+            "index": 12,
+            "zone_index": 21,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "Intersection", "City"],
+            "points": [
+                pt(0.0, 300.0, 1.0, 0.0),
+                pt(500.0, 150.0, 0.8, -0.6),
+                pt(1050.0, -450.0, 0.4, -0.9),
+                pt(1300.0, -1500.0, 0.0, -1.0),
+            ],
+            "links": [
+                {"dest": 10, "type": "Incoming", "flags": []},
+                {"dest": 13, "type": "Outgoing", "flags": []},
+            ],
+        },
+        {
+            "index": 13,
+            "zone_index": 22,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "City"],
+            "points": [pt(1300.0, -1500.0, 0.0, -1.0), pt(1300.0, -4000.0, 0.0, -1.0)],
+            "links": [{"dest": 12, "type": "Incoming", "flags": []}],
+        },
+        # Straight-through lane from lane 10 must stay untouched
+        {
+            "index": 14,
+            "zone_index": 21,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "Intersection", "City"],
+            "points": [pt(0.0, 300.0, 1.0, 0.0), pt(2600.0, 300.0, 1.0, 0.0)],
+            "links": [
+                {"dest": 10, "type": "Incoming", "flags": []},
+                {"dest": 15, "type": "Outgoing", "flags": []},
+            ],
+        },
+        {
+            "index": 15,
+            "zone_index": 23,
+            "width_cm": 400.0,
+            "tags": ["Vehicle", "City"],
+            "points": [pt(2600.0, 300.0, 1.0, 0.0), pt(5000.0, 300.0, 1.0, 0.0)],
+            "links": [{"dest": 14, "type": "Incoming", "flags": []}],
+        },
+    ]
+    med_stats: dict[str, int] = defaultdict(int)
+    fixed_med = repair_median_turns(med_lanes, med_stats)
+    mby = {ln["index"]: ln for ln in fixed_med}
+    if med_stats["median_turns_reshaped"] != 1:
+        fails.append(f"median turns expected 1 reshaped, got {med_stats['median_turns_reshaped']}")
+    turn_pts = mby[12]["points"]
+    if math.dist(turn_pts[0]["pos"], [0.0, 300.0, 65.0]) > 1e-6 or math.dist(turn_pts[-1]["pos"], [1300.0, -1500.0, 65.0]) > 1e-6:
+        fails.append("median turn endpoints drifted")
+    # Second point sits at the end of the straight lead-in (x >= 500 cm, y == 300 cm -> 3.0 m from median center!)
+    if turn_pts[1]["pos"][0] < 480.0 or abs(turn_pts[1]["pos"][1] - 300.0) > 5.0:
+        fails.append(f"median turn did not hold straight lead-in past median nose: pt1={turn_pts[1]['pos']}")
+    if mby[14]["points"] != med_lanes[4]["points"]:
+        fails.append("straight-through lane was unexpectedly reshaped")
+
+    return fails
+
+
 def selftest() -> int:
     """Two vehicle lanes -> two roads; an Intersection lane -> a connecting road
     inside a junction; a pedestrian lane dropped. Links must resolve."""
@@ -3292,6 +3957,7 @@ def selftest() -> int:
     fails.extend(_pocket_selftests())
     fails.extend(_branch_selftests())
     fails.extend(_fix_selftests())
+    fails.extend(_geometry_repair_selftests())
 
     if fails:
         print("SELFTEST FAILED")
@@ -3342,6 +4008,16 @@ def main() -> int:
         metavar="JSON",
         help="apply local lane corrections before converting the ZoneGraph",
     )
+    ap.add_argument(
+        "--no-fix-ramp-crosswalks",
+        action="store_true",
+        help="keep raw ZoneGraph crosswalk positions at street-level freeway ramp mouths",
+    )
+    ap.add_argument(
+        "--no-fix-median-turns",
+        action="store_true",
+        help="keep raw ZoneGraph turning splines beside divided-road raised medians",
+    )
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
 
@@ -3365,6 +4041,8 @@ def main() -> int:
         single_lane_roads=args.single_lane_roads,
         pockets=not args.no_pockets,
         branches=not (args.no_pockets or args.no_branches),
+        fix_ramp_crosswalks=not args.no_fix_ramp_crosswalks,
+        fix_median_turns=not args.no_fix_median_turns,
     )
     with open(args.output, "w", encoding="utf-8") as fh:
         json.dump(out, fh, indent=1)

@@ -6,6 +6,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Engine/EngineTypes.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "UObject/ObjectKey.h"
 #include "UObject/WeakObjectPtr.h"
@@ -80,12 +81,14 @@ private:
     void EnsureMapTopologyCached();
     void RefreshOpenDriveStopSigns();
     void ScanStreamedStopSignProps();
+    void ApplyDuplicateStopSignVisibility(int32 HideMode);
     ATrafficLightBase *EnsureSentinelTrafficLight();
     bool IsJunctionClearForVehicle(const ACarlaWheeledVehicle *EgoVehicle,
                                    const FStopApproach &Approach) const;
     void ReleaseAllHeldVehicles();
 
     bool bTopologyCached = false;
+    int32 AppliedHideStopSignMode = -1;
     TArray<FTopologyApproach> TopologyApproaches;
     TArray<FStopApproach> StopApproaches;
     int32 NextApproachGroupId = 1;
@@ -94,6 +97,9 @@ private:
     TSet<FObjectKey> ProcessedStopBoxes;
     TSet<FObjectKey> ScannedFastGeoContainers;
     TSet<FObjectKey> ScannedStaticMeshActors;
+    TMap<FObjectKey, bool> AppliedStopSignHiddenState;
+    TSet<FObjectKey> SpawnedPropStopSignKeys;
+    TMap<FObjectKey, TEnumAsByte<ECollisionEnabled::Type>> OriginalStopSignMeshCollision;
     TArray<FVector> DiscoveredPropLocations;
     TArray<TWeakObjectPtr<ATrafficSignBase>> SpawnedPropStopSigns;
 
@@ -102,4 +108,5 @@ private:
     uint32 SentinelDormantActorId = 0;
 
     double LastDiscoveryScanTime = -10.0;
+    double LastVisibilityScanTime = -10.0;
 };

@@ -1,9 +1,9 @@
 {
     "FileVersion": 3,
-    "Version": 7,
-    "VersionName": "1.6.2",
+    "Version": 8,
+    "VersionName": "1.6.3",
     "FriendlyName": "CARLA Mass Bridge",
-    "Description": "Synchronises Epic's MassTraffic intersection signals and crosswalks (with pedestrian clearance) with CARLA traffic lights, enforces OpenDRIVE and FastGeo STOP signs, bridges Mass ECS traffic, trailers, parked vehicles, and crowd entities with per-mesh 3D bounds, collision-sensor events, traffic-safety guards, right-of-way yielding to CARLA actors and pedestrians, control handover to CARLA actors, and relocation of recycled MassTraffic vehicles, pins remote World Partition streaming anchors and streams the cells along ray casts, tags FastGeoStreaming and MassVisualizer geometry for semantic segmentation, and drives real-time HDR rear-view and wing mirrors across CARLA vehicles.",
+    "Description": "Synchronises Epic's MassTraffic intersection signals and crosswalks (with pedestrian clearance) with CARLA traffic lights, enforces OpenDRIVE and FastGeo STOP signs while hiding duplicate CARLA STOP meshes, repairs ZoneGraph freeway ramp crosswalks and divided-road turning lanes with tightened MassTraffic turn steering and MassCrowd static-obstacle recovery, bridges Mass ECS traffic, trailers, parked vehicles, and crowd entities with per-mesh 3D bounds, collision-sensor events, traffic-safety guards, right-of-way yielding to CARLA actors and pedestrians, control handover to CARLA actors, and relocation of recycled MassTraffic vehicles, pins remote World Partition streaming anchors and streams the cells along ray casts, tags FastGeoStreaming and MassVisualizer geometry for semantic segmentation, and drives real-time HDR rear-view and wing mirrors across CARLA vehicles.",
     "Category": "Simulation",
     "CreatedBy": "City Sample -> CARLA",
     "CanContainContent": false,

@@ -246,6 +246,15 @@ are in the code comments too; this is the index.
   traffic while leaving skinned `USkeletalMeshComponent` vehicles untouched. Keep
   `r.DistanceFieldAO=0` in `[GlobalIlluminationQuality@0..Cine]`,
   `DefaultEngine.ini` `[SystemSettings]`, and `CarlaMassBridgeModule.cpp`.
+- **ZoneGraph runtime repairs must run before `MassTraffic` and `MassCrowd`
+  without re-registering `AZoneGraphData`.** Calling `UnregisterZoneGraphData`
+  and `RegisterZoneGraphData` bumps `FZoneGraphDataHandle::Generation` and trips
+  `ZoneGraphAnnotationSubsystem.h:37` against queued initial crowd-lane events.
+  Instead, call `Collection.InitializeDependency<UMassCrowdSubsystem>()` and
+  `<UMassTrafficSubsystem>()` before binding `OnPostZoneGraphDataAdded`; UE's
+  `TMulticastDelegate::Broadcast` invokes listeners in reverse (LIFO) order, so
+  binding last runs repairs first (`crowdBuilt=0 trafficBuilt=0`). Read CVars
+  with `GetValueOnAnyThread()` in worker-thread Mass processors.
 
 ## Rules
 
